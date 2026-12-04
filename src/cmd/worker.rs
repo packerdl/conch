@@ -202,7 +202,15 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
     // Resolved before claiming the task so a bad `dispatch:<id>` leaves no failed dispatch behind.
     let reuse = match &a.worktree {
         Worktree::Current => Some(std::env::current_dir()?),
-        Worktree::New => None,
+        Worktree::New => {
+            let cwd = std::env::current_dir()?;
+            if git(&cwd, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+                None
+            } else {
+                eprintln!("orch: not a git repo, starting the worker in the current directory");
+                Some(cwd)
+            }
+        }
         Worktree::Dispatch(id) => {
             let path = ctx
                 .store

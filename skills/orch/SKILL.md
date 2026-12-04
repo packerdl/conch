@@ -37,7 +37,10 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
    `orch task-create --title "<t>" --spec-file <path> [--deps <id>,<id>]`
 3. Start ready tasks: `orch task-list --ready`, then
    `orch worker-start --task <id> --agent claude|opencode|pi|codex [--worktree new|current|dispatch:<id>] [--keep-open]`.
-   Use `--worktree new` when workers edit code in parallel. `current` is the caller's cwd.
+   The default `--worktree new` gives each worker its own git worktree on an `orch/<dispatch>` branch
+   (outside a git repo it falls back to your cwd). A fresh worktree has no installed dependencies, so put
+   setup steps such as `npm install` in the spec. `current` is your cwd: use it only for read-only or
+   non-code work.
    `dispatch:<id>` starts the worker in another worker's worktree, the standard way to chain a reviewer
    onto an implementer. Keep it to about 4 workers at once.
    For a one-off, `orch worker-start --spec "<spec>" --agent <a>` creates the task too.

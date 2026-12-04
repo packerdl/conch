@@ -217,8 +217,8 @@ pub struct WorkerStart {
     /// Agent to run: claude, opencode, pi or codex
     #[arg(long)]
     pub agent: String,
-    /// Where the worker runs: `current` (your cwd), `new` (a fresh git worktree) or `dispatch:<id>` (that worker's worktree)
-    #[arg(long, default_value = "current")]
+    /// Where the worker runs: `new` (a fresh git worktree, the default; falls back to your cwd outside git), `current` (your cwd) or `dispatch:<id>` (that worker's worktree)
+    #[arg(long, default_value = "new")]
     pub worktree: Worktree,
     /// Branch or commit a `new` worktree starts from
     #[arg(long)]
