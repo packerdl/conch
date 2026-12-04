@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use super::{Ctx, worker};
 use crate::error::StoreError;
-use crate::model::{Gate, Run, Task};
+use crate::model::{Dispatch, Gate, Run, Task};
 use crate::output::{emit, table};
 use crate::reap;
 use crate::store::StatusTable;
@@ -109,6 +109,13 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
         ))
         .into());
     }
+    // Settled workers whose pane is still open, including ones counting down to close.
+    let panes: Vec<Dispatch> = ctx
+        .store
+        .list_dispatches(&id, false)?
+        .into_iter()
+        .filter(|d| d.status != "running" && !reap::is_closed(d))
+        .collect();
     for d in &running {
         worker::force_stop(ctx, d)?;
     }
@@ -117,28 +124,39 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
     let r = ctx.store.close_run(&id)?;
     let stopped: Vec<String> = running.iter().map(|d| d.id.clone()).collect();
     let cancelled: Vec<String> = open.iter().map(|t| t.id.clone()).collect();
+    let closed_panes: Vec<String> = panes.iter().map(|d| d.id.clone()).collect();
     let mut out = vec![line(&r)];
     out.extend(stopped.iter().map(|d| format!("  stopped worker {d}")));
     out.extend(
         open.iter()
-            .map(|t| format!("  cancelled task {} {}: {}", t.id, t.status, t.title)),
+            .map(|t| format!("  cancelled task {} (was {}): {}", t.id, t.status, t.title)),
     );
+    out.extend(
+        panes
+            .iter()
+            .map(|d| format!("  closed pane {} ({})", d.id, d.status)),
+    );
+    if stopped.is_empty() && cancelled.is_empty() && panes.is_empty() {
+        out.push("  nothing to stop or cancel".into());
+    }
     emit(
         ctx.json,
         &Closed {
             run: r,
             stopped,
             cancelled,
+            closed_panes,
         },
         &out.join("\n"),
     )
 }
 
-/// A closed run plus what `--force` stopped and cancelled.
+/// A closed run plus what `--force` stopped and cancelled, and the panes it closed.
 #[derive(Serialize)]
 struct Closed {
     #[serde(flatten)]
     run: Run,
     stopped: Vec<String>,
     cancelled: Vec<String>,
+    closed_panes: Vec<String>,
 }

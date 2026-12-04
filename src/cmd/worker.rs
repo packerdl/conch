@@ -380,12 +380,17 @@ pub fn stop(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
     let d = ctx.store.get_dispatch(id)?;
     let (d, what) = if d.status == "running" {
         reap::driver_stop(&d)?;
-        (ctx.store.stop_dispatch(id)?, "stopped, pane closed")
+        (
+            ctx.store.stop_dispatch(id)?,
+            "stopped, pane closed".to_string(),
+        )
     } else if reap::is_closed(&d) {
         return Err(StoreError::Conflict(format!("dispatch {id} pane already closed")).into());
     } else {
         reap::close_pane(&mut ctx.store, &d)?;
-        (ctx.store.get_dispatch(id)?, "pane closed")
+        let d = ctx.store.get_dispatch(id)?;
+        let what = format!("pane closed (status unchanged: {})", d.status);
+        (d, what)
     };
     let v = View {
         duration_ms: duration_ms(&d),

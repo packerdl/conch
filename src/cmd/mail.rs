@@ -53,14 +53,15 @@ pub fn done(
     summary: Option<&str>,
 ) -> anyhow::Result<()> {
     let id = Ctx::require_dispatch()?;
+    // Absolute against the worker's cwd, since the coordinator reads it from elsewhere.
+    let report = report.map(std::path::absolute).transpose()?;
     let mut body = format!("outcome: {}", outcome.as_str());
-    if let Some(r) = report {
+    if let Some(r) = &report {
         body.push_str(&format!("\nreport: {}", r.display()));
     }
     if let Some(s) = summary {
         body.push_str(&format!("\n{s}"));
     }
-    let report = report.map(std::path::absolute).transpose()?;
     ctx.store.settle_dispatch(
         &id,
         outcome.as_str(),

@@ -23,6 +23,7 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
   - `orch done --outcome succeeded --summary "<what changed, with evidence>" [--report <path>]`
   - `orch done --outcome failed --summary "<what failed and why>"`
 - `--report` is the path of a markdown write-up with details for the coordinator, not a code file.
+  A relative path is resolved against your cwd and reported as an absolute path.
 - Evidence means commands you ran and their results. A failing test or check is still reported honestly.
   Never claim success you did not verify.
 - Do not merge, push, or delete branches unless your task says to.
@@ -60,7 +61,7 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
    `orch gate-create --task <id> --question "<q>" --options a,b`, then `orch gate-resolve --gate <id> --choice a`.
 7. `orch worker-stop --dispatch <id>` stops a running worker, and also closes the pane of a settled one
    now (its status stays). `orch run-close` closes every open pane and refuses while tasks are pending or
-   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks, and lists them.
+   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks, and lists them, along with each pane it closed.
    Worktrees and `orch/<dispatch>` branches remain after `run-close`. Merging or removing them is your call.
 
 A worker's `succeeded` is a claim, not proof. Check its evidence, or start a reviewer task on another

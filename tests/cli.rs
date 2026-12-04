@@ -614,7 +614,7 @@ fn worker_stop_says_what_it_did() {
     );
     assert_eq!(
         env.text(&["worker-stop", "--dispatch", &ib]).trim(),
-        format!("{ib} pane closed")
+        format!("{ib} pane closed (status unchanged: succeeded)")
     );
 }
 
@@ -679,12 +679,46 @@ fn run_close_force_lists_what_it_stopped_and_cancelled() {
         "{human}"
     );
     assert!(
-        human.contains(&format!("cancelled task {pending}")),
+        human.contains(&format!("cancelled task {pending} (was pending): later")),
         "{human}"
     );
     assert!(
-        human.contains(&format!("cancelled task {}", s(&a, "task_id"))),
+        human.contains(&format!(
+            "cancelled task {} (was dispatched): ",
+            s(&a, "task_id")
+        )),
         "{human}"
+    );
+    assert!(!human.contains("nothing to stop"), "{human}");
+}
+
+#[test]
+fn run_close_lists_panes_it_closed_and_says_when_idle() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.done(&a, &[]);
+    let id = s(&a, "id");
+    let human = env.text(&["run-close"]);
+    assert!(
+        human.contains(&format!("closed pane {id} (succeeded)")),
+        "{human}"
+    );
+    assert!(!human.contains("nothing to stop"), "{human}");
+
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.done(&a, &[]);
+    env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
+    let closed = env.json(&["run-close"]);
+    assert_eq!(closed["closed_panes"], serde_json::json!([]));
+
+    let mut env = Env::new();
+    env.run();
+    assert!(
+        env.text(&["run-close"])
+            .contains("nothing to stop or cancel")
     );
 }
 
@@ -827,6 +861,8 @@ fn done_stores_summary_report_and_timing() {
     assert_eq!(s(&shown, "summary"), "added util");
     let report = s(&shown, "report_path");
     assert!(Path::new(&report).is_absolute() && report.ends_with("REVIEW.md"));
+    let body = s(&env.json(&["check", "--types", "worker_done"])[0], "body");
+    assert!(body.contains(&format!("report: {report}")), "{body}");
     assert!(shown["started_at"].as_i64().unwrap() <= shown["settled_at"].as_i64().unwrap());
     assert!(shown["duration_ms"].as_i64().unwrap() >= 0);
 
