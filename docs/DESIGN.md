@@ -1,0 +1,120 @@
+# orch design
+
+`orch` is a harness-agnostic orchestration CLI for coding agents (Claude Code, OpenCode, Pi, Codex).
+A coordinator agent splits work into tasks, starts worker agents, exchanges messages with them and
+blocks until something needs its attention. It is modeled on Orca IDE's `orca orchestration`, without
+being tied to a terminal app: terminal control lives behind a swappable `Driver`.
+
+## Layers
+
+- `model` + `store`: runs, tasks and their dependencies, dispatches, the mailbox, gates. SQLite. Never imports `driver`.
+- `driver`: the `Driver` trait plus implementations (`rex`, `mock`). Depends on `model` only.
+- `cmd` + `wait`: the verbs. The only code that sees both the store and a driver.
+- `skills/orch/SKILL.md`: teaches agents the verbs and conventions. Mentions no driver.
+
+## Driver contract
+
+```rust
+pub struct SpawnSpec { pub argv: Vec<String>, pub cwd: PathBuf, pub env: Vec<(String, String)>, pub label: String }
+pub enum WorkerStatus { Working, Idle, Blocked { kind: String, msg: String }, Done, Error { msg: String }, Exited { code: Option<i32> } }
+
+pub trait Driver {
+    fn name(&self) -> &'static str;
+    fn spawn(&self, spec: &SpawnSpec) -> Result<Handle, DriverError>;
+    fn send(&self, h: &Handle, text: &str) -> Result<(), DriverError>;   // types text and submits it
+    fn read(&self, h: &Handle, lines: usize) -> Result<String, DriverError>;
+    fn stop(&self, h: &Handle) -> Result<(), DriverError>;
+    fn status(&self, h: &Handle) -> Result<WorkerStatus, DriverError>; // current status, for polling and dedupe
+    fn events(&self, handles: &[Handle], tx: Sender<(Handle, WorkerStatus)>) -> Result<(), DriverError>; // blocks; run on a thread
+}
+```
+
+`Handle` is an opaque string the driver can parse. The store keeps `driver` and `handle` columns, so
+a run started under one driver stays readable after switching. The core maps an agent name to `argv`;
+drivers never know which harness they are running.
+
+Driver selection: `ORCH_DRIVER` env, default `rex`. `mock` exists for tests.
+
+## Identity and addressing
+
+- A run's coordinator mailbox is `run:<run_id>`. A worker's mailbox is `dispatch:<dispatch_id>`.
+- Workers get `ORCH_RUN`, `ORCH_DISPATCH`, `ORCH_TASK` and `ORCH_DB` in their environment at spawn.
+- Run resolution for any verb: `--run` flag, else `ORCH_RUN`, else the single active run (error if zero or several).
+- Sender resolution: `ORCH_DISPATCH` set means `dispatch:<id>`, else `run:<id>`.
+
+## State
+
+DB path: `ORCH_DB`, else `$XDG_STATE_HOME/orch/orch.db`, else `~/.local/state/orch/orch.db`.
+Every connection: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Every write uses an
+`IMMEDIATE` transaction. Never hold a transaction across a driver call. Times are unix milliseconds.
+IDs are a prefix plus a short random suffix (`run_`, `tsk_`, `dsp_`, `gate_`); message IDs are integers.
+
+Tables: `runs`, `tasks`, `task_deps`, `dispatches`, `messages`, `gates`. Schema in `migrations/`.
+
+Task status: `pending`, `dispatched`, `completed`, `failed`, `cancelled`. A task is ready when it is
+`pending`, every dependency is `completed`, and it has no pending gate.
+
+Dispatch status: `running`, `succeeded`, `failed`, `stopped`. Dispatches keep `last_status` (the last
+driver status seen, stored as encoded JSON and emitted as a JSON value) to dedupe events, and `retry_of`.
+They also record `worktree` (the directory the worker ran in, always set), `keep_open`, `summary` and
+`report_path` (from `orch done`), `started_at`/`settled_at`, and `closed_at` (when orch closed the pane).
+A pane is open while the dispatch has a handle and no `closed_at`.
+
+A task only counts as ready while its run is `active`.
+
+## Verbs
+
+Global flags: `--json`, `--db`, `--run`. Stdout is data, stderr is logs.
+Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, already settled), 1 other.
+
+| Verb | Does |
+|---|---|
+| `run-create --objective` | Creates an active run, prints its id |
+| `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates and unread coordinator messages |
+| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed |
+| `task-create --title --spec/--spec-file [--deps a,b] [--parent]` | |
+| `task-list [--ready] [--status]` | |
+| `task-update --task [--status] [--note]` | |
+| `worker-start (--task \| --spec \| --spec-file) --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, refuses if not ready, resolves the worktree (`current` is the caller's cwd, `new` creates a git worktree, `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver, records the dispatch with its worktree, marks the task `dispatched` |
+| `worker-list`, `worker-show --dispatch` | Include live `driver_status` for running workers. Settled workers show whether the pane is open or closed. `worker-show` also prints task, worktree, branch, duration, summary and report path |
+| `worker-read --dispatch [--lines] [--raw]` | Human output drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything |
+| `worker-stop --dispatch` | Closes the pane through the driver. A running dispatch becomes `stopped` and its task returns to `pending`. A settled dispatch keeps its status. Exit 5 if the pane is already closed |
+| `send --to <addr> --type <t> [--subject] (--body \| --body-file)` | Message types: `status`, `question`, `reply`, `worker_done`, `escalation`, `note` |
+| `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done`, settles the dispatch and task, storing `--summary` and `--report` (made absolute) on the dispatch |
+| `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
+| `reply --id <msg> --body` | Sends `reply` to the asker and nudges its worker via the driver |
+| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. For a coordinator, each returned `worker_done` closes that worker's pane through `driver.stop` unless the dispatch has `keep_open` or the call used `--peek`. A failing stop is logged to stderr and is not fatal |
+| `gate-create --task --question --options a,b`, `gate-resolve --gate --choice`, `gate-list` | |
+
+### Agents
+
+Built-in agent table maps a name to an argv template with a `{prompt_file}` placeholder. Override with
+`ORCH_AGENT_<NAME>` (a shell-split string). Initial entries: `claude`, `opencode`, `pi`, `codex`.
+The prompt file contains a preamble (task id, dispatch id, how to use `orch ask` and `orch done`, the
+rule that a failing check is still reported, never claim success without evidence) and the task spec.
+
+### Waking the coordinator
+
+`check --wait` is the only blocking call and needs no daemon. While waiting it:
+
+1. Polls the caller's mailbox every 250 ms.
+2. For a coordinator, runs `driver.events()` on a thread for the run's `running` dispatches. Each status
+   that differs from `last_status` becomes a message to `run:<id>`. `Done` becomes `status`, because
+   harnesses report it at the end of every turn. `Exited` without a prior `worker_done` becomes
+   `escalation` and marks the dispatch and task `failed`. `Blocked` becomes `question` with the driver's
+   message, `Error` becomes `escalation`. `Idle` and `Working` only update `last_status`.
+   Before streaming, it reads `driver.status()` for each running dispatch so changes made while nobody
+   was waiting are not lost.
+3. Returns as soon as at least one message exists, or exits 4 on timeout.
+
+### Reply delivery
+
+`reply` stores the message, then, if the target dispatch is running and its driver status is `Idle`,
+`Done` or `Blocked`, sends `Reply to your question: <body>` when the body is under 1 KB, else
+`You have new orch messages. Run: orch check`. If the worker is `Working`, the message waits; the worker
+sees it the next time it runs `orch check`.
+
+## Not in v1
+
+Remote servers, chat-style workers, `--interrupt`, a circuit breaker, idempotent request replay,
+a config file.

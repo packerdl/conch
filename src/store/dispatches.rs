@@ -1,0 +1,303 @@
+use rusqlite::{OptionalExtension, Row, params};
+
+use super::mail::insert_message;
+use super::tasks::READY;
+use super::{Store, new_id, now_ms};
+use crate::error::StoreError;
+use crate::model::{Dispatch, WorkerStatus};
+
+const COLS: &str = "id, run_id, task_id, agent, driver, handle, worktree, prompt_file, status, last_status, retry_of, keep_open, summary, report_path, created_at, started_at, settled_at, closed_at";
+
+fn dispatch_from(r: &Row) -> rusqlite::Result<Dispatch> {
+    Ok(Dispatch {
+        id: r.get("id")?,
+        run_id: r.get("run_id")?,
+        task_id: r.get("task_id")?,
+        agent: r.get("agent")?,
+        driver: r.get("driver")?,
+        handle: r.get("handle")?,
+        worktree: r.get("worktree")?,
+        prompt_file: r.get("prompt_file")?,
+        status: r.get("status")?,
+        last_status: r
+            .get::<_, Option<String>>("last_status")?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        retry_of: r.get("retry_of")?,
+        keep_open: r.get("keep_open")?,
+        summary: r.get("summary")?,
+        report_path: r.get("report_path")?,
+        created_at: r.get("created_at")?,
+        started_at: r.get("started_at")?,
+        settled_at: r.get("settled_at")?,
+        closed_at: r.get("closed_at")?,
+    })
+}
+
+impl Store {
+    /// Claims a ready task: inserts a `running` dispatch (no handle yet) and marks the task `dispatched`.
+    /// Runs before the driver spawn so two racing starters cannot both win.
+    pub fn begin_dispatch(
+        &mut self,
+        run_id: &str,
+        task_id: &str,
+        agent: &str,
+        driver: &str,
+        keep_open: bool,
+    ) -> Result<Dispatch, StoreError> {
+        let id = new_id("dsp");
+        self.write(|tx| {
+            let ready: i64 = tx.query_row(
+                &format!("SELECT COUNT(*) FROM tasks t WHERE t.id = ?1 AND {READY}"),
+                [task_id],
+                |r| r.get(0),
+            )?;
+            if ready == 0 {
+                let exists: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))?;
+                return Err(if exists == 0 {
+                    StoreError::NotFound(format!("task {task_id}"))
+                } else {
+                    StoreError::Conflict(format!("task {task_id} is not ready"))
+                });
+            }
+            let retry_of: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM dispatches WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [task_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let now = now_ms();
+            tx.execute(
+                "INSERT INTO dispatches (id, run_id, task_id, agent, driver, retry_of, keep_open, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, run_id, task_id, agent, driver, retry_of, keep_open, now],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'dispatched', updated_at = ?2 WHERE id = ?1",
+                params![task_id, now],
+            )?;
+            Ok(())
+        })?;
+        self.get_dispatch(&id)
+    }
+
+    pub fn finish_spawn(
+        &mut self,
+        id: &str,
+        handle: &str,
+        worktree: Option<&str>,
+        prompt_file: &str,
+    ) -> Result<Dispatch, StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE dispatches SET handle = ?2, worktree = ?3, prompt_file = ?4, started_at = ?5 WHERE id = ?1",
+                params![id, handle, worktree, prompt_file, now_ms()],
+            )?;
+            Ok(())
+        })?;
+        self.get_dispatch(id)
+    }
+
+    /// Spawn failed: mark the dispatch failed and give the task back.
+    pub fn fail_spawn(&mut self, id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let now = now_ms();
+            tx.execute(
+                "UPDATE dispatches SET status = 'failed', settled_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'pending', updated_at = ?2
+                 WHERE id = (SELECT task_id FROM dispatches WHERE id = ?1)",
+                params![id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_dispatch(&self, id: &str) -> Result<Dispatch, StoreError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {COLS} FROM dispatches WHERE id = ?1"),
+                [id],
+                dispatch_from,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))
+    }
+
+    pub fn list_dispatches(
+        &self,
+        run_id: &str,
+        only_running: bool,
+    ) -> Result<Vec<Dispatch>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM dispatches WHERE run_id = ?1 AND (?2 = 0 OR status = 'running') ORDER BY created_at, rowid"
+        ))?;
+        let rows = stmt.query_map(params![run_id, only_running], dispatch_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Worker finished: posts `worker_done` to the coordinator, settles the dispatch and the task atomically.
+    pub fn settle_dispatch(
+        &mut self,
+        id: &str,
+        outcome: &str,
+        body: &str,
+        summary: Option<&str>,
+        report_path: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if outcome != "succeeded" && outcome != "failed" {
+            return Err(StoreError::Invalid(format!("unknown outcome {outcome}")));
+        }
+        self.write(|tx| {
+            let (run_id, task_id, status): (String, String, String) = tx
+                .query_row(
+                    "SELECT run_id, task_id, status FROM dispatches WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
+            if status != "running" {
+                return Err(StoreError::Conflict(format!(
+                    "dispatch {id} already {status}"
+                )));
+            }
+            let now = now_ms();
+            tx.execute(
+                "UPDATE dispatches SET status = ?2, settled_at = ?3, summary = ?4, report_path = ?5 WHERE id = ?1",
+                params![id, outcome, now, summary, report_path],
+            )?;
+            let task_status = if outcome == "succeeded" {
+                "completed"
+            } else {
+                "failed"
+            };
+            tx.execute(
+                "UPDATE tasks SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                params![task_id, task_status, now],
+            )?;
+            insert_message(
+                tx,
+                (
+                    &run_id,
+                    &format!("dispatch:{id}"),
+                    &format!("run:{run_id}"),
+                    "worker_done",
+                ),
+                Some(outcome),
+                body,
+                None,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Marks a running dispatch stopped (pane closed too) and returns its task to `pending`.
+    pub fn stop_dispatch(&mut self, id: &str) -> Result<Dispatch, StoreError> {
+        self.write(|tx| {
+            let now = now_ms();
+            let n = tx.execute(
+                "UPDATE dispatches SET status = 'stopped', settled_at = ?2, closed_at = COALESCE(closed_at, ?2) WHERE id = ?1 AND status = 'running'",
+                params![id, now],
+            )?;
+            if n == 0 {
+                return Err(StoreError::Conflict(format!("dispatch {id} is not running")));
+            }
+            tx.execute(
+                "UPDATE tasks SET status = 'pending', updated_at = ?2
+                 WHERE id = (SELECT task_id FROM dispatches WHERE id = ?1)",
+                params![id, now],
+            )?;
+            Ok(())
+        })?;
+        self.get_dispatch(id)
+    }
+
+    /// Records that the dispatch's pane was closed.
+    pub fn mark_closed(&mut self, id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE dispatches SET closed_at = COALESCE(closed_at, ?2) WHERE id = ?1",
+                params![id, now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records a driver status for a running dispatch. A status equal to `last_status` is a no-op.
+    /// Returns the message posted to the coordinator, if the status needs its attention.
+    pub fn apply_status(
+        &mut self,
+        id: &str,
+        status: &WorkerStatus,
+    ) -> Result<Option<i64>, StoreError> {
+        let encoded =
+            serde_json::to_string(status).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        self.write(|tx| {
+            let (run_id, cur, last): (String, String, Option<String>) = tx
+                .query_row(
+                    "SELECT run_id, status, last_status FROM dispatches WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
+            if cur != "running" || last.as_deref() == Some(encoded.as_str()) {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE dispatches SET last_status = ?2 WHERE id = ?1",
+                params![id, encoded],
+            )?;
+            let (kind, subject, body) = match status {
+                // Harnesses report `done` at the end of every turn, so it is not a failure.
+                WorkerStatus::Done => (
+                    "status",
+                    "worker turn ended".to_string(),
+                    format!("dispatch {id} finished a turn without running orch done"),
+                ),
+                WorkerStatus::Exited { .. } => {
+                    // Settle here so later events for this dispatch are ignored.
+                    let now = now_ms();
+                    tx.execute(
+                        "UPDATE dispatches SET status = 'failed', settled_at = ?2 WHERE id = ?1",
+                        params![id, now],
+                    )?;
+                    tx.execute(
+                        "UPDATE tasks SET status = 'failed', updated_at = ?2
+                         WHERE id = (SELECT task_id FROM dispatches WHERE id = ?1)",
+                        params![id, now],
+                    )?;
+                    (
+                        "escalation",
+                        "worker exited without reporting".to_string(),
+                        format!("dispatch {id} exited ({encoded}) without running orch done"),
+                    )
+                }
+                WorkerStatus::Blocked { kind, msg } => {
+                    ("question", format!("blocked: {kind}"), msg.clone())
+                }
+                WorkerStatus::Error { msg } => {
+                    ("escalation", "worker error".to_string(), msg.clone())
+                }
+                WorkerStatus::Idle | WorkerStatus::Working => return Ok(None),
+            };
+            let mid = insert_message(
+                tx,
+                (
+                    &run_id,
+                    &format!("dispatch:{id}"),
+                    &format!("run:{run_id}"),
+                    kind,
+                ),
+                Some(&subject),
+                &body,
+                None,
+            )?;
+            Ok(Some(mid))
+        })
+    }
+}

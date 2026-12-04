@@ -1,0 +1,110 @@
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use super::{Ctx, worker};
+use crate::error::StoreError;
+use crate::model::{Gate, Run, Task};
+use crate::output::{emit, table};
+use crate::store::StatusTable;
+
+fn line(r: &Run) -> String {
+    format!("{} {} {}", r.id, r.status, r.objective)
+}
+
+pub fn create(ctx: &mut Ctx, objective: &str) -> anyhow::Result<()> {
+    let r = ctx.store.create_run(objective)?;
+    emit(ctx.json, &r, &r.id)
+}
+
+pub fn list(ctx: &Ctx) -> anyhow::Result<()> {
+    let runs = ctx.store.list_runs()?;
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|r| vec![r.id.clone(), r.status.clone(), r.objective.clone()])
+        .collect();
+    emit(
+        ctx.json,
+        &runs,
+        &table(&["ID", "STATUS", "OBJECTIVE"], &rows, "no runs"),
+    )
+}
+
+/// A run plus what needs the coordinator's attention.
+#[derive(Serialize)]
+struct Summary {
+    #[serde(flatten)]
+    run: Run,
+    tasks: BTreeMap<String, i64>,
+    dispatches: BTreeMap<String, i64>,
+    open_gates: Vec<Gate>,
+    unread_messages: usize,
+}
+
+fn counts(c: &BTreeMap<String, i64>) -> String {
+    if c.is_empty() {
+        return "none".into();
+    }
+    c.iter()
+        .map(|(k, n)| format!("{n} {k}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn show(ctx: &Ctx) -> anyhow::Result<()> {
+    let run = ctx.store.get_run(&ctx.run_id()?)?;
+    let sum = Summary {
+        tasks: ctx.store.status_counts(StatusTable::Tasks, &run.id)?,
+        dispatches: ctx.store.status_counts(StatusTable::Dispatches, &run.id)?,
+        open_gates: ctx.store.list_gates(&run.id, Some("pending"))?,
+        unread_messages: ctx.store.unread_count(&format!("run:{}", run.id))?,
+        run,
+    };
+    let mut out = vec![
+        line(&sum.run),
+        format!("tasks: {}", counts(&sum.tasks)),
+        format!("workers: {}", counts(&sum.dispatches)),
+        format!("open gates: {}", sum.open_gates.len()),
+    ];
+    out.extend(
+        sum.open_gates
+            .iter()
+            .map(|g| format!("  {} {}", g.id, g.question)),
+    );
+    out.push(format!("unread messages: {}", sum.unread_messages));
+    emit(ctx.json, &sum, &out.join("\n"))
+}
+
+pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
+    let id = ctx.run_id()?;
+    let run = ctx.store.get_run(&id)?;
+    if run.status != "active" {
+        return Err(StoreError::Conflict(format!("run {id} already closed")).into());
+    }
+    let running = ctx.store.list_dispatches(&id, true)?;
+    let open: Vec<Task> = ctx
+        .store
+        .list_tasks(&id, false, None)?
+        .into_iter()
+        .filter(|t| t.status == "pending" || t.status == "dispatched")
+        .collect();
+    if !force && (!running.is_empty() || !open.is_empty()) {
+        let blockers: Vec<String> = open
+            .iter()
+            .map(|t| format!("  task {} {}: {}", t.id, t.status, t.title))
+            .chain(running.iter().map(|d| format!("  worker {} running", d.id)))
+            .collect();
+        return Err(StoreError::Conflict(format!(
+            "run {id} has open work, finish it or pass --force to stop workers and cancel tasks\n{}",
+            blockers.join("\n")
+        ))
+        .into());
+    }
+    for d in &running {
+        worker::force_stop(ctx, d)?;
+    }
+    ctx.store.cancel_open_tasks(&id)?;
+    worker::close_all_panes(ctx, &id)?;
+    let r = ctx.store.close_run(&id)?;
+    emit(ctx.json, &r, &line(&r))
+}
