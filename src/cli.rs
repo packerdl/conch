@@ -7,13 +7,13 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 #[command(name = "orch", version, about = "Orchestrate coding agents")]
 pub struct Cli {
     /// Print JSON instead of human text
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
     /// SQLite database path
-    #[arg(long, global = true, env = "ORCH_DB")]
+    #[arg(long, global = true, env = "ORCH_DB", help_heading = "Global options")]
     pub db: Option<PathBuf>,
     /// Run id (default: the single active run)
-    #[arg(long, global = true, env = "ORCH_RUN")]
+    #[arg(long, global = true, env = "ORCH_RUN", help_heading = "Global options")]
     pub run: Option<String>,
     #[command(subcommand)]
     pub command: Command,
@@ -82,13 +82,26 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// Close a worker's pane (a running worker becomes stopped, a settled one keeps its status)
+    /// Close a worker's pane now (a running worker becomes stopped, a settled one keeps its status)
     WorkerStop {
         /// Dispatch id
         #[arg(long)]
         dispatch: String,
     },
-    /// Send a message to a run or dispatch mailbox
+    /// Cancel a scheduled pane close and never close this worker's pane automatically
+    WorkerKeepOpen {
+        /// Dispatch id
+        #[arg(long)]
+        dispatch: String,
+    },
+    /// Internal: wait until a settled worker's pane is due, then close it
+    #[command(hide = true)]
+    WorkerReap {
+        /// Dispatch id
+        #[arg(long)]
+        dispatch: String,
+    },
+    /// Send a message to a run or dispatch mailbox (typed into an idle worker, else delivered when it next idles)
     Send(Send),
     /// Worker only: report the task finished and settle the dispatch
     Done {
@@ -120,6 +133,12 @@ pub enum Command {
         #[arg(long)]
         body: String,
     },
+    /// List every message sent to an address with when it was created, delivered and read
+    Inbox {
+        /// Recipient address, run:<id> or dispatch:<id> (default: your own mailbox)
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Print unread messages for the caller and mark them read, optionally blocking until one arrives
     Check {
         /// Block until a message arrives
@@ -131,7 +150,7 @@ pub enum Command {
         /// Only messages of these types, comma separated
         #[arg(long, value_delimiter = ',')]
         types: Vec<String>,
-        /// Do not mark messages read or close finished workers' panes
+        /// Do not mark messages read
         #[arg(long)]
         peek: bool,
     },
@@ -204,7 +223,7 @@ pub struct WorkerStart {
     /// Label for the spawned worker
     #[arg(long)]
     pub name: Option<String>,
-    /// Do not close the worker's pane after its `worker_done` is reported
+    /// Never close the worker's pane automatically after it finishes
     #[arg(long)]
     pub keep_open: bool,
 }

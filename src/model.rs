@@ -31,6 +31,8 @@ pub struct Task {
     pub status: String,
     pub note: Option<String>,
     pub deps: Vec<String>,
+    /// A pending gate holds the task back.
+    pub gated: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -49,7 +51,7 @@ pub struct Dispatch {
     /// The last driver status seen, as a JSON value (stored encoded, decoded on read).
     pub last_status: Option<serde_json::Value>,
     pub retry_of: Option<String>,
-    /// Keep the pane open after `worker_done` is reported.
+    /// Never close the pane automatically.
     pub keep_open: bool,
     pub summary: Option<String>,
     pub report_path: Option<String>,
@@ -58,6 +60,8 @@ pub struct Dispatch {
     pub settled_at: Option<i64>,
     /// When orch closed the pane, if it did.
     pub closed_at: Option<i64>,
+    /// When the pane is due to close, set when the dispatch settles (never for `keep_open`).
+    pub close_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +76,8 @@ pub struct Message {
     pub body: String,
     pub reply_to: Option<i64>,
     pub created_at: i64,
+    /// When the text was typed into the worker's terminal, or the recipient read it.
+    pub delivered_at: Option<i64>,
     pub read_at: Option<i64>,
 }
 
@@ -108,4 +114,18 @@ pub enum WorkerStatus {
     Done,
     Error { msg: String },
     Exited { code: Option<i32> },
+}
+
+impl std::fmt::Display for WorkerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Working => write!(f, "working"),
+            Self::Idle => write!(f, "idle"),
+            Self::Blocked { kind, msg } => write!(f, "blocked ({kind}): {msg}"),
+            Self::Done => write!(f, "done"),
+            Self::Error { msg } => write!(f, "error: {msg}"),
+            Self::Exited { code: Some(c) } => write!(f, "exited with code {c}"),
+            Self::Exited { code: None } => write!(f, "exited"),
+        }
+    }
 }

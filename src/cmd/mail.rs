@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{Ctx, driver_by_name, read_text, worker};
+use super::{Ctx, read_text};
 use crate::cli::{Outcome, Send};
-use crate::driver::{Handle, WorkerStatus};
 use crate::model::Message;
-use crate::output::emit;
+use crate::output::{emit, fmt_ago, table};
+use crate::store::now_ms;
 use crate::wait::Wait;
+use crate::{delivery, reap};
 
 fn sent_line(m: &Message) -> String {
     format!("sent #{} to {}", m.id, m.to_addr)
@@ -41,6 +42,7 @@ pub fn send(ctx: &mut Ctx, a: Send) -> anyhow::Result<()> {
         &body,
         None,
     )?;
+    let m = deliver_to(ctx, m);
     emit(ctx.json, &m, &sent_line(&m))
 }
 
@@ -65,7 +67,10 @@ pub fn done(
         &body,
         summary,
         report.as_deref().map(|p| p.to_str().unwrap_or_default()),
+        reap::delay_ms(),
     )?;
+    // This process runs inside the pane, so a detached reaper closes it later.
+    reap::schedule(&mut ctx.store, &ctx.db_path, &id, true);
     emit(
         ctx.json,
         &json!({ "dispatch": id, "outcome": outcome.as_str() }),
@@ -94,33 +99,17 @@ pub fn ask(ctx: &mut Ctx, question: &str, options: &[String]) -> anyhow::Result<
     emit(ctx.json, &m, &sent_line(&m))
 }
 
-/// Pushes the reply into the worker's terminal when it is waiting on us. Failures only warn,
-/// the stored message is the source of truth.
-fn nudge(ctx: &Ctx, to: &str, body: &str) -> anyhow::Result<()> {
-    let Some(id) = to.strip_prefix("dispatch:") else {
-        return Ok(());
-    };
-    let d = ctx.store.get_dispatch(id)?;
-    let Some(h) = d
-        .handle
-        .clone()
-        .map(Handle)
-        .filter(|_| d.status == "running")
-    else {
-        return Ok(());
-    };
-    let driver = driver_by_name(&d.driver)?;
-    if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } =
-        driver.status(&h)?
+/// Types the message into a waiting worker. Failures only warn, the stored message is the source of truth.
+fn deliver_to(ctx: &mut Ctx, m: Message) -> Message {
+    if let Some(id) = m.to_addr.strip_prefix("dispatch:")
+        && let Err(e) = delivery::deliver(&mut ctx.store, id)
     {
-        let text = if body.len() < 1024 {
-            format!("Reply to your question: {body}")
-        } else {
-            "You have new orch messages. Run: orch check".to_string()
-        };
-        driver.send(&h, &text)?;
+        eprintln!(
+            "orch: message stored, could not deliver to {}: {e:#}",
+            m.to_addr
+        );
     }
-    Ok(())
+    ctx.store.get_message(m.id).unwrap_or(m)
 }
 
 pub fn reply(ctx: &mut Ctx, id: i64, body: &str) -> anyhow::Result<()> {
@@ -132,13 +121,39 @@ pub fn reply(ctx: &mut Ctx, id: i64, body: &str) -> anyhow::Result<()> {
         body,
         Some(id),
     )?;
-    if let Err(e) = nudge(ctx, &orig.from_addr, body) {
-        eprintln!(
-            "orch: reply stored, could not nudge {}: {e:#}",
-            orig.from_addr
-        );
-    }
+    let m = deliver_to(ctx, m);
     emit(ctx.json, &m, &sent_line(&m))
+}
+
+fn ago(t: Option<i64>) -> String {
+    t.map_or_else(|| "-".into(), |t| fmt_ago(now_ms() - t))
+}
+
+pub fn inbox(ctx: &Ctx, to: Option<&str>) -> anyhow::Result<()> {
+    let addr = match to {
+        Some(a) => a.to_string(),
+        None => Ctx::my_addr(&ctx.run_id()?),
+    };
+    let msgs = ctx.store.list_messages(&addr)?;
+    let rows: Vec<_> = msgs
+        .iter()
+        .map(|m| {
+            vec![
+                format!("#{}", m.id),
+                m.kind.clone(),
+                m.from_addr.clone(),
+                ago(Some(m.created_at)),
+                ago(m.delivered_at),
+                ago(m.read_at),
+            ]
+        })
+        .collect();
+    let human = table(
+        &["ID", "TYPE", "FROM", "CREATED", "DELIVERED", "READ"],
+        &rows,
+        "no messages",
+    );
+    emit(ctx.json, &msgs, &human)
 }
 
 pub fn check(
@@ -150,6 +165,7 @@ pub fn check(
 ) -> anyhow::Result<()> {
     let run = ctx.run_id()?;
     let addr = Ctx::my_addr(&run);
+    reap::reap_due(&mut ctx.store, &run);
     let msgs = if wait {
         Wait {
             run_id: &run,
@@ -159,20 +175,11 @@ pub fn check(
             peek,
             timeout: Duration::from_secs(timeout),
             driver: &Ctx::current_driver_name(),
+            db: &ctx.db_path,
         }
         .run(&mut ctx.store)?
     } else {
         ctx.store.inbox(&addr, types, peek)?
     };
-    // The coordinator has now been told, so finished workers' panes are no longer needed.
-    if !peek && Ctx::my_dispatch().is_none() {
-        for id in msgs
-            .iter()
-            .filter(|m| m.kind == "worker_done")
-            .filter_map(|m| m.from_addr.strip_prefix("dispatch:"))
-        {
-            worker::auto_close(ctx, id);
-        }
-    }
     emit(ctx.json, &msgs, &render(&msgs))
 }

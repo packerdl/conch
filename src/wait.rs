@@ -1,13 +1,15 @@
 //! `check --wait`: poll the mailbox, and for a coordinator fold driver events into messages.
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::driver;
+use crate::driver::{self, WorkerStatus};
 use crate::error::CliError;
 use crate::model::{Handle, Message};
 use crate::store::Store;
+use crate::{delivery, reap};
 
 const POLL: Duration = Duration::from_millis(250);
 
@@ -20,9 +22,25 @@ pub struct Wait<'a> {
     pub peek: bool,
     pub timeout: Duration,
     pub driver: &'a str,
+    pub db: &'a Path,
 }
 
 impl Wait<'_> {
+    /// Records a status, schedules the pane close if it settled the dispatch, and delivers pending
+    /// messages once the worker is waiting for input.
+    fn apply(&self, store: &mut Store, id: &str, status: &WorkerStatus) -> anyhow::Result<()> {
+        let posted = store.apply_status(id, status, reap::delay_ms())?;
+        if matches!(status, WorkerStatus::Exited { .. }) && posted.is_some() {
+            reap::schedule(store, self.db, id, false);
+        }
+        if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } = status
+            && let Err(e) = delivery::deliver(store, id)
+        {
+            eprintln!("orch: could not deliver messages to {id}: {e:#}");
+        }
+        Ok(())
+    }
+
     pub fn run(&self, store: &mut Store) -> anyhow::Result<Vec<Message>> {
         let deadline = Instant::now() + self.timeout;
         let mut by_handle: HashMap<Handle, String> = HashMap::new();
@@ -39,7 +57,7 @@ impl Wait<'_> {
             if let Ok(drv) = driver::select(self.driver) {
                 for (h, id) in &by_handle {
                     if let Ok(status) = drv.status(h) {
-                        store.apply_status(id, &status)?;
+                        self.apply(store, id, &status)?;
                     }
                 }
             }
@@ -58,6 +76,9 @@ impl Wait<'_> {
             }
         }
         loop {
+            if self.coordinator {
+                reap::reap_due(store, self.run_id);
+            }
             let msgs = store.inbox(self.addr, self.types, self.peek)?;
             if !msgs.is_empty() {
                 return Ok(msgs);
@@ -72,7 +93,7 @@ impl Wait<'_> {
                 Some(r) => match r.recv_timeout(step) {
                     Ok((h, status)) => {
                         if let Some(id) = by_handle.get(&h) {
-                            store.apply_status(id, &status)?;
+                            self.apply(store, id, &status)?;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

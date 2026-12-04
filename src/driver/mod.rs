@@ -15,6 +15,10 @@ pub trait Driver {
     fn send(&self, h: &Handle, text: &str) -> Result<(), DriverError>;
     fn read(&self, h: &Handle, lines: usize) -> Result<String, DriverError>;
     fn stop(&self, h: &Handle) -> Result<(), DriverError>;
+    /// Whether a person is looking at the pane right now. Drivers that cannot tell say no.
+    fn focused(&self, _h: &Handle) -> Result<bool, DriverError> {
+        Ok(false)
+    }
     /// Current status, for polling and dedupe.
     fn status(&self, h: &Handle) -> Result<WorkerStatus, DriverError>;
     /// Blocks while emitting status changes. Run on a thread.

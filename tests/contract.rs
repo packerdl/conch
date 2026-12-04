@@ -108,4 +108,108 @@ fn rex_satisfies_contract() {
         b < dn && dn < ex && b.is_some(),
         "unexpected sequence {seen:?}"
     );
+
+    focused_follows_rex_focus();
+    detached_reaper_closes_a_real_pane();
+}
+
+/// A block spawned with `--focus=false` is not focused until someone focuses it.
+fn focused_follows_rex_focus() {
+    let session = std::env::var("ORCH_REX_SESSION").unwrap();
+    let h = RexDriver
+        .spawn(&SpawnSpec {
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: std::env::temp_dir(),
+            env: vec![],
+            label: "focus".into(),
+        })
+        .unwrap();
+    assert!(!RexDriver.focused(&h).unwrap());
+    let block = h.0.strip_prefix("rex:").unwrap();
+    let out = Command::new("rex")
+        .args(["focus", "-s", &session, block])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rex focus failed");
+    assert!(RexDriver.focused(&h).unwrap());
+    RexDriver.stop(&h).unwrap();
+}
+
+/// A worker pane runs `orch done` with a 2 s close delay. The detached reaper must close that pane
+/// later and still record `closed_at`, although the process that started it died with the pane.
+/// Reads the session from `ORCH_REX_SESSION`, set by the caller. Polls the driver and the store
+/// directly, because every `orch` read verb would close the overdue pane itself.
+fn detached_reaper_closes_a_real_pane() {
+    let bin = env!("CARGO_BIN_EXE_orch");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("orch.db");
+    let orch = |args: &[&str], run: Option<&str>| -> serde_json::Value {
+        let mut c = Command::new(bin);
+        c.args(args)
+            .arg("--json")
+            .current_dir(std::env::temp_dir())
+            .env("ORCH_DB", &db)
+            .env("ORCH_DRIVER", "rex")
+            .env(
+                "ORCH_AGENT_REAPER",
+                format!("sh -c 'ORCH_CLOSE_DELAY=2 {bin} done --outcome succeeded --summary ok; sleep 60'"),
+            );
+        if let Some(r) = run {
+            c.env("ORCH_RUN", r);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let run = orch(&["run-create", "--objective", "reaper"], None);
+    let run = run["id"].as_str().unwrap();
+    let d = orch(
+        &[
+            "worker-start",
+            "--spec",
+            "x",
+            "--agent",
+            "reaper",
+            "--worktree",
+            "current",
+        ],
+        Some(run),
+    );
+    let (id, handle) = (
+        d["id"].as_str().unwrap(),
+        Handle(d["handle"].as_str().unwrap().into()),
+    );
+
+    let store = agent_orchestration::store::Store::open(&db).unwrap();
+    let wait_for = |what: &str, f: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what}");
+    };
+    wait_for("orch done", &|| {
+        store.get_dispatch(id).unwrap().status == "succeeded"
+    });
+    let settled = store.get_dispatch(id).unwrap();
+    assert!(settled.close_at.unwrap() - settled.settled_at.unwrap() == 2000);
+    assert!(
+        !matches!(RexDriver.status(&handle), Ok(WorkerStatus::Exited { .. })),
+        "pane closed before its delay"
+    );
+    wait_for("the reaper to close the pane", &|| {
+        matches!(
+            RexDriver.status(&handle),
+            Ok(WorkerStatus::Exited { code: None })
+        )
+    });
+    wait_for("closed_at", &|| {
+        store.get_dispatch(id).unwrap().closed_at.is_some()
+    });
 }

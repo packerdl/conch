@@ -141,11 +141,11 @@ fn settle_is_single_shot() {
     let d = s
         .begin_dispatch(&run, &t.id, "claude", "mock", false)
         .unwrap();
-    s.settle_dispatch(&d.id, "succeeded", "ok", None, None)
+    s.settle_dispatch(&d.id, "succeeded", "ok", None, None, 0)
         .unwrap();
     assert_eq!(s.get_task(&t.id).unwrap().status, "completed");
     assert!(matches!(
-        s.settle_dispatch(&d.id, "failed", "again", None, None),
+        s.settle_dispatch(&d.id, "failed", "again", None, None, 0),
         Err(StoreError::Conflict(_))
     ));
 }

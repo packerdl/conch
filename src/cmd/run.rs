@@ -6,6 +6,7 @@ use super::{Ctx, worker};
 use crate::error::StoreError;
 use crate::model::{Gate, Run, Task};
 use crate::output::{emit, table};
+use crate::reap;
 use crate::store::StatusTable;
 
 fn line(r: &Run) -> String {
@@ -39,6 +40,8 @@ struct Summary {
     dispatches: BTreeMap<String, i64>,
     open_gates: Vec<Gate>,
     unread_messages: usize,
+    /// Messages to running workers that were neither typed in nor read yet.
+    undelivered_to_workers: usize,
 }
 
 fn counts(c: &BTreeMap<String, i64>) -> String {
@@ -51,13 +54,15 @@ fn counts(c: &BTreeMap<String, i64>) -> String {
         .join(", ")
 }
 
-pub fn show(ctx: &Ctx) -> anyhow::Result<()> {
+pub fn show(ctx: &mut Ctx) -> anyhow::Result<()> {
     let run = ctx.store.get_run(&ctx.run_id()?)?;
+    reap::reap_due(&mut ctx.store, &run.id);
     let sum = Summary {
         tasks: ctx.store.status_counts(StatusTable::Tasks, &run.id)?,
         dispatches: ctx.store.status_counts(StatusTable::Dispatches, &run.id)?,
         open_gates: ctx.store.list_gates(&run.id, Some("pending"))?,
         unread_messages: ctx.store.unread_count(&format!("run:{}", run.id))?,
+        undelivered_to_workers: ctx.store.undelivered_to_workers(&run.id)?,
         run,
     };
     let mut out = vec![
@@ -72,6 +77,10 @@ pub fn show(ctx: &Ctx) -> anyhow::Result<()> {
             .map(|g| format!("  {} {}", g.id, g.question)),
     );
     out.push(format!("unread messages: {}", sum.unread_messages));
+    out.push(format!(
+        "undelivered to workers: {}",
+        sum.undelivered_to_workers
+    ));
     emit(ctx.json, &sum, &out.join("\n"))
 }
 
@@ -106,5 +115,30 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
     ctx.store.cancel_open_tasks(&id)?;
     worker::close_all_panes(ctx, &id)?;
     let r = ctx.store.close_run(&id)?;
-    emit(ctx.json, &r, &line(&r))
+    let stopped: Vec<String> = running.iter().map(|d| d.id.clone()).collect();
+    let cancelled: Vec<String> = open.iter().map(|t| t.id.clone()).collect();
+    let mut out = vec![line(&r)];
+    out.extend(stopped.iter().map(|d| format!("  stopped worker {d}")));
+    out.extend(
+        open.iter()
+            .map(|t| format!("  cancelled task {} {}: {}", t.id, t.status, t.title)),
+    );
+    emit(
+        ctx.json,
+        &Closed {
+            run: r,
+            stopped,
+            cancelled,
+        },
+        &out.join("\n"),
+    )
+}
+
+/// A closed run plus what `--force` stopped and cancelled.
+#[derive(Serialize)]
+struct Closed {
+    #[serde(flatten)]
+    run: Run,
+    stopped: Vec<String>,
+    cancelled: Vec<String>,
 }

@@ -29,6 +29,7 @@ impl Env {
             .env("ORCH_DB", self.dir.path().join("orch.db"))
             .env("ORCH_MOCK_DIR", self.mock_dir())
             .env("ORCH_DRIVER", "mock")
+            .env("ORCH_CLOSE_DELAY", "3600")
             .env_remove("ORCH_RUN")
             .env_remove("ORCH_DISPATCH")
             .env_remove("ORCH_TASK");
@@ -98,6 +99,34 @@ impl Env {
         let mut args = vec!["done", "--outcome", "succeeded"];
         args.extend(extra);
         self.worker_json(&s(d, "id"), &s(d, "task_id"), &args);
+    }
+
+    /// Worker `done` with a given `ORCH_CLOSE_DELAY` (seconds).
+    fn done_delay(&self, d: &Value, delay: &str) {
+        self.cmd(&["done", "--outcome", "succeeded", "--json"])
+            .env("ORCH_DISPATCH", s(d, "id"))
+            .env("ORCH_TASK", s(d, "task_id"))
+            .env("ORCH_CLOSE_DELAY", delay)
+            .assert()
+            .success();
+    }
+
+    fn set_status(&self, d: &Value, status: WorkerStatus) {
+        let mut st = self.mock();
+        st.statuses.insert(s(d, "handle"), status);
+        st.save(&self.mock_dir()).unwrap();
+    }
+
+    /// The detached reaper is asynchronous, so poll the dispatch until `f` holds.
+    fn wait_for(&self, d: &Value, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..100 {
+            let v = self.show(d);
+            if f(&v) {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what}");
     }
 
     fn show(&self, d: &Value) -> Value {
@@ -300,25 +329,358 @@ fn run_resolution_errors_without_a_run() {
 }
 
 #[test]
-fn worker_done_closes_pane_unless_keep_open() {
+fn done_schedules_close_and_keep_open_never_does() {
     let mut env = Env::new();
     env.run();
     let a = env.start(&[]);
     let b = env.start(&["--keep-open"]);
     env.done(&a, &[]);
     env.done(&b, &[]);
-    // Not reported yet, so nothing is closed, and peek reports nothing as consumed.
-    env.json(&["check", "--peek"]);
+    let (sa, sb) = (env.show(&a), env.show(&b));
+    assert_eq!(
+        sa["close_at"].as_i64().unwrap() - sa["settled_at"].as_i64().unwrap(),
+        3_600_000
+    );
+    assert!(sb["close_at"].is_null());
+    assert!(sa["closed_at"].is_null());
+    let human = env.text(&["worker-show", "--dispatch", &s(&a, "id")]);
+    assert!(human.contains("pane: closes in "), "{human}");
+    let human = env.text(&["worker-show", "--dispatch", &s(&b, "id")]);
+    assert!(human.contains("pane: kept open"), "{human}");
+    // Reporting the message to the coordinator no longer closes anything.
+    assert_eq!(types(&env.json(&["check"])), ["worker_done", "worker_done"]);
     assert!(env.mock().stopped.is_empty());
-    assert!(env.show(&a)["closed_at"].is_null());
+}
 
-    let got = env.json(&["check"]);
-    assert_eq!(types(&got), ["worker_done", "worker_done"]);
+#[test]
+fn zero_delay_closes_the_pane_right_away() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.done_delay(&a, "0");
+    let v = env.wait_for(&a, "pane close", |v| v["closed_at"].is_i64());
+    assert_eq!(v["status"], "succeeded");
+    assert_eq!(env.mock().stopped, vec![s(&a, "handle")]);
+}
+
+#[test]
+fn overdue_panes_are_reaped_by_later_verbs() {
+    let mut env = Env::new();
+    let run = env.run();
+    let a = env.start(&[]);
+    // Settle straight through the store, as if the detached reaper had died.
+    let mut store =
+        agent_orchestration::store::Store::open(&env.dir.path().join("orch.db")).unwrap();
+    store
+        .settle_dispatch(&s(&a, "id"), "succeeded", "ok", None, None, 1000)
+        .unwrap();
+    assert!(env.text(&["worker-list"]).contains("pane closes in"));
+    assert!(env.mock().stopped.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    env.json(&["run-show"]);
     assert_eq!(env.mock().stopped, vec![s(&a, "handle")]);
     assert!(env.show(&a)["closed_at"].is_i64());
-    assert!(env.show(&b)["closed_at"].is_null());
-    assert_eq!(env.show(&a)["status"], "succeeded");
-    assert_eq!(env.show(&b)["keep_open"], true);
+    assert_eq!(s(&env.json(&["run-show"]), "id"), run);
+}
+
+#[test]
+fn focused_pane_is_kept_open() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let mut st = env.mock();
+    st.focused.push(s(&a, "handle"));
+    st.save(&env.mock_dir()).unwrap();
+    env.done_delay(&a, "0");
+    let v = env.wait_for(&a, "keep_open", |v| v["keep_open"] == true);
+    assert!(v["close_at"].is_null() && v["closed_at"].is_null());
+    assert!(env.mock().stopped.is_empty());
+    // Later verbs leave it alone.
+    env.json(&["worker-list"]);
+    assert!(env.mock().stopped.is_empty());
+}
+
+#[test]
+fn worker_keep_open_cancels_the_close() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    env.done(&a, &[]);
+    let kept = env.json(&["worker-keep-open", "--dispatch", &s(&a, "id")]);
+    assert_eq!(kept["keep_open"], true);
+    assert!(kept["close_at"].is_null());
+    // Also works while the worker still runs, and then settling sets no close_at.
+    env.json(&["worker-keep-open", "--dispatch", &s(&b, "id")]);
+    env.done(&b, &[]);
+    assert!(env.show(&b)["close_at"].is_null());
+    let human = env.text(&["worker-show", "--dispatch", &s(&b, "id")]);
+    assert!(human.contains("pane: kept open"), "{human}");
+    env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
+    env.cmd(&["worker-keep-open", "--dispatch", &s(&a, "id")])
+        .assert()
+        .code(5);
+}
+
+#[test]
+fn exited_worker_escalates_in_plain_words_and_schedules_close() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    env.set_status(&a, WorkerStatus::Exited { code: Some(3) });
+    env.set_status(&b, WorkerStatus::Exited { code: None });
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    let bodies: Vec<String> = out
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| s(m, "body"))
+        .collect();
+    assert!(
+        bodies.contains(&format!(
+            "dispatch {} exited with code 3 without running orch done",
+            s(&a, "id")
+        )),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.contains(&format!(
+            "dispatch {} exited without running orch done",
+            s(&b, "id")
+        )),
+        "{bodies:?}"
+    );
+    assert!(env.show(&a)["close_at"].is_i64());
+    assert!(env.show(&a)["closed_at"].is_null());
+}
+
+#[test]
+fn exited_worker_with_zero_delay_is_closed_by_check() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.set_status(&a, WorkerStatus::Exited { code: Some(1) });
+    env.cmd(&["check", "--wait", "--timeout", "5"])
+        .env("ORCH_CLOSE_DELAY", "0")
+        .assert()
+        .success();
+    assert!(env.show(&a)["closed_at"].is_i64());
+    assert_eq!(env.mock().stopped, vec![s(&a, "handle")]);
+}
+
+#[test]
+fn send_to_idle_worker_types_it_in_and_busy_worker_gets_it_when_idle() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let id = s(&a, "id");
+    let to = format!("dispatch:{id}");
+
+    env.set_status(&a, WorkerStatus::Idle);
+    let m = env.json(&[
+        "send",
+        "--to",
+        &to,
+        "--type",
+        "note",
+        "--body",
+        "use python 3",
+    ]);
+    assert!(m["delivered_at"].is_i64());
+    let sent = env.mock().sent;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "Note from coordinator: use python 3");
+
+    // A long body is replaced by a pointer to `orch check`.
+    let long = "x".repeat(2000);
+    env.json(&["send", "--to", &to, "--type", "note", "--body", &long]);
+    assert_eq!(
+        env.mock().sent[1].text,
+        "You have new orch messages. Run: orch check"
+    );
+
+    // A working worker keeps it pending.
+    env.set_status(&a, WorkerStatus::Working);
+    let m = env.json(&["send", "--to", &to, "--type", "note", "--body", "later"]);
+    assert!(m["delivered_at"].is_null());
+    assert_eq!(env.mock().sent.len(), 2);
+    let show = env.text(&["run-show"]);
+    assert!(show.contains("undelivered to workers: 1"), "{show}");
+    assert_eq!(env.json(&["run-show"])["undelivered_to_workers"], 1);
+
+    // check --wait delivers it when it sees the worker idle.
+    env.set_status(&a, WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    let sent = env.mock().sent;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2].text, "Note from coordinator: later");
+    assert!(
+        env.text(&["run-show"])
+            .contains("undelivered to workers: 0")
+    );
+    // Delivered once only.
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.mock().sent.len(), 3);
+}
+
+#[test]
+fn reply_to_busy_worker_waits_and_inbox_shows_receipts() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let (id, task) = (s(&a, "id"), s(&a, "task_id"));
+    let ask = env.worker_json(&id, &task, &["ask", "--question", "q?"]);
+    let ask_id = ask["id"].as_i64().unwrap().to_string();
+    let reply = env.json(&["reply", "--id", &ask_id, "--body", "yes"]);
+    assert!(reply["delivered_at"].is_null());
+    assert!(env.mock().sent.is_empty());
+
+    let to = format!("dispatch:{id}");
+    let human = env.text(&["inbox", "--to", &to]);
+    assert!(
+        human.contains("reply") && human.contains("CREATED"),
+        "{human}"
+    );
+    let list = env.json(&["inbox", "--to", &to]);
+    assert!(list[0]["delivered_at"].is_null() && list[0]["read_at"].is_null());
+
+    env.json(&["check"]);
+    env.set_status(&a, WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.mock().sent[0].text, "Reply to your question: yes");
+    let list = env.json(&["inbox", "--to", &to]);
+    assert!(list[0]["delivered_at"].is_i64() && list[0]["read_at"].is_null());
+
+    // The worker reading it records read_at.
+    env.worker_json(&id, &task, &["check"]);
+    let list = env.json(&["inbox", "--to", &to]);
+    assert!(list[0]["read_at"].is_i64());
+    // Without --to a coordinator lists its own mailbox.
+    assert_eq!(env.json(&["inbox"])[0]["type"], "question");
+}
+
+#[test]
+fn task_list_marks_gated_tasks() {
+    let mut env = Env::new();
+    env.run();
+    let t = s(
+        &env.json(&["task-create", "--title", "hold", "--spec", "x"]),
+        "id",
+    );
+    let gate = s(
+        &env.json(&[
+            "gate-create",
+            "--task",
+            &t,
+            "--question",
+            "ok?",
+            "--options",
+            "yes,no",
+        ]),
+        "id",
+    );
+    let human = env.text(&["task-list"]);
+    assert!(human.contains("pending (gated)"), "{human}");
+    assert_eq!(env.json(&["task-list"])[0]["gated"], true);
+    env.json(&["gate-resolve", "--gate", &gate, "--choice", "yes"]);
+    let human = env.text(&["task-list"]);
+    assert!(!human.contains("gated"), "{human}");
+    assert_eq!(env.json(&["task-list"])[0]["gated"], false);
+}
+
+#[test]
+fn worker_stop_says_what_it_did() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    env.done(&b, &[]);
+    let (ia, ib) = (s(&a, "id"), s(&b, "id"));
+    assert_eq!(
+        env.text(&["worker-stop", "--dispatch", &ia]).trim(),
+        format!("{ia} stopped, pane closed")
+    );
+    assert_eq!(
+        env.text(&["worker-stop", "--dispatch", &ib]).trim(),
+        format!("{ib} pane closed")
+    );
+}
+
+#[test]
+fn spawned_argv_carries_the_full_prompt() {
+    let mut env = Env::new();
+    env.run();
+    let spec =
+        "Line one\nsay \"hi\" and 'bye' with `ticks` and $HOME and {prompt_file}\nLine three";
+    let a = env.json(&["worker-start", "--spec", spec, "--agent", "claude"]);
+    let argv = env.mock().spawned[0].spec.argv.clone();
+    assert_eq!(argv.len(), 2);
+    assert!(argv[1].contains(spec), "{}", argv[1]);
+    assert!(argv[1].contains(&format!("Dispatch id: {}", s(&a, "id"))));
+    assert!(argv[1].contains("orch done"));
+    // The prompt file is still written for the record.
+    let file = env
+        .dir
+        .path()
+        .join("prompts")
+        .join(format!("{}.md", s(&a, "id")));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), argv[1]);
+
+    // Overrides can use {prompt} and {prompt_file}.
+    let out = env
+        .cmd(&[
+            "worker-start",
+            "--spec",
+            "other",
+            "--agent",
+            "mine",
+            "--json",
+        ])
+        .env(
+            "ORCH_AGENT_MINE",
+            "mybin --msg {prompt} --file {prompt_file}",
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let b: Value = serde_json::from_slice(&out).unwrap();
+    let argv = env.mock().spawned[1].spec.argv.clone();
+    assert_eq!(argv[0..2], ["mybin", "--msg"]);
+    assert!(argv[2].contains("other"));
+    assert!(argv[4].ends_with(&format!("{}.md", s(&b, "id"))));
+}
+
+#[test]
+fn run_close_force_lists_what_it_stopped_and_cancelled() {
+    let mut env = Env::new();
+    env.run();
+    let pending = s(
+        &env.json(&["task-create", "--title", "later", "--spec", "x"]),
+        "id",
+    );
+    let a = env.start(&[]);
+    let human = env.text(&["run-close", "--force"]);
+    assert!(
+        human.contains(&format!("stopped worker {}", s(&a, "id"))),
+        "{human}"
+    );
+    assert!(
+        human.contains(&format!("cancelled task {pending}")),
+        "{human}"
+    );
+    assert!(
+        human.contains(&format!("cancelled task {}", s(&a, "task_id"))),
+        "{human}"
+    );
 }
 
 #[test]
@@ -468,12 +830,12 @@ fn done_stores_summary_report_and_timing() {
         "status: succeeded",
         "summary: added util",
         "REVIEW.md",
-        "pane: open",
+        "pane: closes in",
         "task: ",
     ] {
         assert!(human.contains(want), "missing {want} in {human}");
     }
-    assert!(env.text(&["worker-list"]).contains("pane open"));
+    assert!(env.text(&["worker-list"]).contains("pane closes in"));
     env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
     assert!(env.text(&["worker-list"]).contains("pane closed"));
 }
@@ -529,7 +891,7 @@ fn worker_read_strips_chrome_unless_raw() {
     env.run();
     let a = env.start(&[]);
     let mut st = env.mock();
-    let raw = "hello\n\n\n┃  \n▀▀▀▀▀▀\n\nworld\n";
+    let raw = "hello   \n\n\n┃  \n▀▀▀▀▀▀\n\nworld\t \n";
     st.sent.push(agent_orchestration::driver::mock::Sent {
         handle: s(&a, "handle"),
         text: raw.into(),
@@ -582,4 +944,23 @@ fn help_describes_every_subcommand_and_flag() {
             assert!(described, "{n}: flag without help: {l}");
         }
     }
+}
+
+#[test]
+fn subcommand_help_lists_command_options_before_global_ones() {
+    let out = cargo_bin_cmd!("orch")
+        .args(["worker-start", "-h"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let help = String::from_utf8(out).unwrap();
+    let at = |needle: &str| {
+        help.find(needle)
+            .unwrap_or_else(|| panic!("no {needle} in {help}"))
+    };
+    assert!(at("--keep-open") < at("Global options"), "{help}");
+    assert!(at("Global options") < at("--json"), "{help}");
+    assert!(at("Global options") < at("--run"), "{help}");
 }

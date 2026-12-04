@@ -5,13 +5,13 @@ use anyhow::{Context, bail};
 use serde::Serialize;
 
 use super::{Ctx, driver_by_name, read_text};
-use crate::agents;
 use crate::cli::{WorkerStart, Worktree};
 use crate::driver::{Driver, Handle, SpawnSpec, WorkerStatus};
-use crate::error::{DriverError, StoreError};
+use crate::error::StoreError;
 use crate::model::{Dispatch, Task};
 use crate::output::{emit, table};
 use crate::store::now_ms;
+use crate::{agents, reap};
 
 /// A dispatch plus the driver's live status. Named `driver_status` because `status` is the dispatch state.
 #[derive(Serialize)]
@@ -37,12 +37,19 @@ fn fmt_duration(ms: i64) -> String {
     }
 }
 
-/// A pane counts as closed once orch closed it, or when no pane was ever spawned.
-fn pane(d: &Dispatch) -> &'static str {
-    if d.closed_at.is_some() || d.handle.is_none() {
-        "closed"
+/// What is going to happen to the pane: closed, kept open, closing in N seconds, or just open.
+fn pane(d: &Dispatch) -> String {
+    if reap::is_closed(d) {
+        "closed".into()
+    } else if d.keep_open {
+        "kept open".into()
+    } else if let Some(at) = d.close_at {
+        match at - now_ms() {
+            left if left > 0 => format!("closes in {}s", (left + 999) / 1000),
+            _ => "closing".into(),
+        }
     } else {
-        "open"
+        "open".into()
     }
 }
 
@@ -65,7 +72,7 @@ fn line(v: &View) -> String {
     let live = v
         .driver_status
         .as_ref()
-        .map(|s| format!(" ({s:?})"))
+        .map(|s| format!(" ({s})"))
         .unwrap_or_default();
     format!(
         "{} {} task={} agent={}{live}",
@@ -115,7 +122,9 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
          How to work:\n\
          - Ask the coordinator when you are blocked or need a decision: orch ask --question \"...\" [--options a,b]\n\
          - Then run orch check --wait to receive the reply.\n\
+         - Before you finish, run orch check in case the coordinator sent you notes.\n\
          - When you are finished, run: orch done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
+           --report is the path of a markdown write-up with details, not a code file.\n\
          - If a check, test or build fails, still report it with --outcome failed and say what failed.\n\
          - Never claim success without evidence, such as passing test output.\n\n\
          # Task spec\n\n{spec}\n",
@@ -144,9 +153,10 @@ fn spawn(
         .join("prompts");
     std::fs::create_dir_all(&dir)?;
     let prompt_file = dir.join(format!("{}.md", d.id));
-    std::fs::write(&prompt_file, prompt(task, &d.id))?;
+    let prompt = prompt(task, &d.id);
+    std::fs::write(&prompt_file, &prompt)?;
     let spec = SpawnSpec {
-        argv: agents::argv_for(&a.agent, &prompt_file)?,
+        argv: agents::argv_for(&a.agent, &prompt_file, &prompt)?,
         cwd: cwd.clone(),
         env: vec![
             ("ORCH_RUN".into(), d.run_id.clone()),
@@ -217,10 +227,12 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
     }
 }
 
-pub fn list(ctx: &Ctx) -> anyhow::Result<()> {
+pub fn list(ctx: &mut Ctx) -> anyhow::Result<()> {
+    let run = ctx.run_id()?;
+    reap::reap_due(&mut ctx.store, &run);
     let views: Vec<View> = ctx
         .store
-        .list_dispatches(&ctx.run_id()?, false)?
+        .list_dispatches(&run, false)?
         .into_iter()
         .map(view)
         .collect();
@@ -231,7 +243,7 @@ pub fn list(ctx: &Ctx) -> anyhow::Result<()> {
             let live = v
                 .driver_status
                 .as_ref()
-                .map_or_else(|| format!("pane {}", pane(d)), |s| format!("{s:?}"));
+                .map_or_else(|| format!("pane {}", pane(d)), |s| s.to_string());
             vec![
                 d.id.clone(),
                 d.task_id.clone(),
@@ -277,13 +289,15 @@ fn detail(ctx: &Ctx, v: &View) -> anyhow::Result<String> {
         out.push(format!("report: {r}"));
     }
     if let Some(s) = &v.driver_status {
-        out.push(format!("driver status: {s:?}"));
+        out.push(format!("driver status: {s}"));
     }
     out.push(format!("pane: {}", pane(d)));
     Ok(out.join("\n"))
 }
 
-pub fn show(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
+pub fn show(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
+    let run = ctx.store.get_dispatch(id)?.run_id;
+    reap::reap_due(&mut ctx.store, &run);
     let v = view(ctx.store.get_dispatch(id)?);
     emit(ctx.json, &v, &detail(ctx, &v)?)
 }
@@ -304,13 +318,13 @@ fn is_chrome(line: &str) -> bool {
 /// Drops TUI chrome lines and collapses runs of blank lines into one.
 fn clean(out: &str) -> String {
     let mut lines: Vec<&str> = vec![];
-    for l in out.lines().filter(|l| !is_chrome(l)) {
-        if l.trim().is_empty() && lines.last().is_none_or(|p| p.trim().is_empty()) {
+    for l in out.lines().map(str::trim_end).filter(|l| !is_chrome(l)) {
+        if l.is_empty() && lines.last().is_none_or(|p| p.is_empty()) {
             continue;
         }
         lines.push(l);
     }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+    while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
     lines.join("\n")
@@ -323,45 +337,10 @@ pub fn read(ctx: &Ctx, id: &str, lines: usize, raw: bool) -> anyhow::Result<()> 
     emit(ctx.json, &serde_json::json!({ "output": out }), &human)
 }
 
-/// Asks the driver to close the pane. A pane the driver no longer knows counts as closed.
-fn driver_stop(d: &Dispatch) -> anyhow::Result<()> {
-    match driver_by_name(&d.driver)?.stop(&handle_of(d)?) {
-        Ok(()) | Err(DriverError::NotFound(_)) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Closes a dispatch's pane and records `closed_at`. No-op when it is already closed or never spawned.
-fn close_pane(ctx: &mut Ctx, d: &Dispatch) -> anyhow::Result<()> {
-    if pane(d) == "closed" {
-        return Ok(());
-    }
-    driver_stop(d)?;
-    Ok(ctx.store.mark_closed(&d.id)?)
-}
-
-/// Closes the pane after its `worker_done` was reported, unless the dispatch asked to keep it. Never fatal.
-pub fn auto_close(ctx: &mut Ctx, id: &str) {
-    let result = ctx
-        .store
-        .get_dispatch(id)
-        .map_err(anyhow::Error::from)
-        .and_then(|d| {
-            if d.keep_open {
-                Ok(())
-            } else {
-                close_pane(ctx, &d)
-            }
-        });
-    if let Err(e) = result {
-        eprintln!("orch: could not close pane of {id}: {e:#}");
-    }
-}
-
 /// Closes every pane of the run that is still open. Failures are logged, not fatal.
 pub fn close_all_panes(ctx: &mut Ctx, run_id: &str) -> anyhow::Result<()> {
     for d in ctx.store.list_dispatches(run_id, false)? {
-        if let Err(e) = close_pane(ctx, &d) {
+        if let Err(e) = reap::close_pane(&mut ctx.store, &d) {
             eprintln!("orch: could not close pane of {}: {e:#}", d.id);
         }
     }
@@ -370,7 +349,7 @@ pub fn close_all_panes(ctx: &mut Ctx, run_id: &str) -> anyhow::Result<()> {
 
 /// Stops a running dispatch (task back to pending). Used by `run-close --force`, so failures only warn.
 pub fn force_stop(ctx: &mut Ctx, d: &Dispatch) -> anyhow::Result<()> {
-    if let Err(e) = driver_stop(d) {
+    if let Err(e) = reap::driver_stop(d) {
         eprintln!("orch: could not close pane of {}: {e:#}", d.id);
     }
     ctx.store.stop_dispatch(&d.id)?;
@@ -379,19 +358,35 @@ pub fn force_stop(ctx: &mut Ctx, d: &Dispatch) -> anyhow::Result<()> {
 
 pub fn stop(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
     let d = ctx.store.get_dispatch(id)?;
-    let d = if d.status == "running" {
-        driver_stop(&d)?;
-        ctx.store.stop_dispatch(id)?
-    } else if pane(&d) == "closed" {
+    let (d, what) = if d.status == "running" {
+        reap::driver_stop(&d)?;
+        (ctx.store.stop_dispatch(id)?, "stopped, pane closed")
+    } else if reap::is_closed(&d) {
         return Err(StoreError::Conflict(format!("dispatch {id} pane already closed")).into());
     } else {
-        close_pane(ctx, &d)?;
-        ctx.store.get_dispatch(id)?
+        reap::close_pane(&mut ctx.store, &d)?;
+        (ctx.store.get_dispatch(id)?, "pane closed")
     };
     let v = View {
         duration_ms: duration_ms(&d),
         dispatch: d,
         driver_status: None,
     };
-    emit(ctx.json, &v, &line(&v))
+    emit(ctx.json, &v, &format!("{id} {what}"))
+}
+
+/// Never close this pane automatically: cancels a scheduled close.
+pub fn keep_open(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
+    let d = ctx.store.get_dispatch(id)?;
+    if reap::is_closed(&d) {
+        return Err(StoreError::Conflict(format!("dispatch {id} pane already closed")).into());
+    }
+    let d = ctx.store.set_keep_open(id)?;
+    let v = view(d);
+    emit(ctx.json, &v, &format!("{id} pane kept open"))
+}
+
+/// Hidden verb run by the detached reaper process.
+pub fn reaper(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
+    reap::run_reaper(&mut ctx.store, &ctx.db_path, id)
 }

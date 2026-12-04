@@ -24,7 +24,11 @@ pub fn list(ctx: &Ctx, ready: bool, status: Option<&str>) -> anyhow::Result<()> 
         .map(|t| {
             vec![
                 t.id.clone(),
-                t.status.clone(),
+                if t.gated && t.status == "pending" {
+                    "pending (gated)".into()
+                } else {
+                    t.status.clone()
+                },
                 t.title.clone(),
                 t.deps.join(","),
             ]

@@ -40,3 +40,10 @@ not default to the caller's session. Do not send input to the caller's own pane.
   `child_exited` when the worker exits, so a worker that ends in `done` without `orch done` escalates twice.
 - `rex send` reads text from stdin when no TEXT argument is given, which the driver uses to avoid flag parsing.
 - argv elements with spaces survive `rex run -- ...` intact.
+- Focus: `rex session inspect <session> --json` has `active_window_id`, `windows[].focused_block_id` and `clients[]`
+  (each with `info.kind`, `app` or `cli`, the inspecting CLI is listed too). `rex focus -s <session> <block>` makes the
+  block focused and its window active, and `rex run --focus=false` leaves the focus alone. `rex client ls --json` lists
+  the Rex app attached to every session, so it cannot say which session is on screen. The driver treats a block as
+  watched when it is the focused block of the active window and an `app` client is attached.
+- A 3 KB multi-line argv element (quotes, backticks, `$`, braces) passes `rex run -- argv...` byte for byte (checked
+  by hashing it in `sh -c`). `claude "$prompt"` and `opencode --prompt "$prompt"` both show it whole as the first message.

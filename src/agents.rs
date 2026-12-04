@@ -2,17 +2,17 @@ use std::path::Path;
 
 use crate::error::CliError;
 
-/// Built-in argv templates. `{prompt_file}` is replaced with the prompt path.
+/// Built-in argv templates. `{prompt}` is replaced with the full prompt text as one argv element,
+/// `{prompt_file}` with the path of the file the prompt is also written to.
 fn builtin(name: &str) -> Option<&'static [&'static str]> {
-    const MSG: &str = "Read {prompt_file} and follow the instructions in it.";
-    // Checked in a Rex block: opencode 2.4.3 answered MSG interactively, claude 2.1 and pi 1.7.0 took it as
-    // the positional first message (stopped at the trust dialog and a missing API key respectively).
-    // codex is not installed here, so its template is unverified.
+    // Checked in a Rex block with a 3 KB multi-line prompt full of quotes, backticks and `$`: claude 2.1 and
+    // opencode 2.4 show it whole as the first message. pi 1.7.0 and codex are unverified: pi's configuration
+    // here is broken and codex is not installed.
     Some(match name {
-        "claude" => &["claude", MSG],
-        "opencode" => &["opencode", "--prompt", MSG],
-        "pi" => &["pi", MSG],
-        "codex" => &["codex", MSG],
+        "claude" => &["claude", "{prompt}"],
+        "opencode" => &["opencode", "--prompt", "{prompt}"],
+        "pi" => &["pi", "{prompt}"],
+        "codex" => &["codex", "{prompt}"],
         _ => return None,
     })
 }
@@ -43,7 +43,7 @@ fn shell_split(s: &str) -> Vec<String> {
     out
 }
 
-pub fn argv_for(agent: &str, prompt_file: &Path) -> Result<Vec<String>, CliError> {
+pub fn argv_for(agent: &str, prompt_file: &Path, prompt: &str) -> Result<Vec<String>, CliError> {
     let var = format!("ORCH_AGENT_{}", agent.to_uppercase().replace('-', "_"));
     let template: Vec<String> = match std::env::var(&var) {
         Ok(v) if !v.trim().is_empty() => shell_split(&v),
@@ -58,13 +58,23 @@ pub fn argv_for(agent: &str, prompt_file: &Path) -> Result<Vec<String>, CliError
     let pf = prompt_file.to_string_lossy();
     Ok(template
         .into_iter()
-        .map(|t| t.replace("{prompt_file}", &pf))
+        // The prompt goes last so placeholders inside the prompt text are left alone.
+        .map(|t| t.replace("{prompt_file}", &pf).replace("{prompt}", prompt))
         .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::shell_split;
+    use std::path::Path;
+
+    use super::{argv_for, shell_split};
+
+    #[test]
+    fn prompt_is_one_argv_element_and_not_reexpanded() {
+        let prompt = "line one\n\"q\" `b` $HOME {prompt_file}";
+        let argv = argv_for("opencode", Path::new("/p/f.md"), prompt).unwrap();
+        assert_eq!(argv, ["opencode", "--prompt", prompt]);
+    }
 
     #[test]
     fn splits_quotes() {

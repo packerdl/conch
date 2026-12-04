@@ -6,7 +6,7 @@ use super::{Store, new_id, now_ms};
 use crate::error::StoreError;
 use crate::model::{Dispatch, WorkerStatus};
 
-const COLS: &str = "id, run_id, task_id, agent, driver, handle, worktree, prompt_file, status, last_status, retry_of, keep_open, summary, report_path, created_at, started_at, settled_at, closed_at";
+const COLS: &str = "id, run_id, task_id, agent, driver, handle, worktree, prompt_file, status, last_status, retry_of, keep_open, summary, report_path, created_at, started_at, settled_at, closed_at, close_at";
 
 fn dispatch_from(r: &Row) -> rusqlite::Result<Dispatch> {
     Ok(Dispatch {
@@ -30,6 +30,7 @@ fn dispatch_from(r: &Row) -> rusqlite::Result<Dispatch> {
         started_at: r.get("started_at")?,
         settled_at: r.get("settled_at")?,
         closed_at: r.get("closed_at")?,
+        close_at: r.get("close_at")?,
     })
 }
 
@@ -140,6 +141,7 @@ impl Store {
     }
 
     /// Worker finished: posts `worker_done` to the coordinator, settles the dispatch and the task atomically.
+    /// Unless the dispatch is `keep_open`, its pane is due to close `close_delay_ms` later.
     pub fn settle_dispatch(
         &mut self,
         id: &str,
@@ -147,6 +149,7 @@ impl Store {
         body: &str,
         summary: Option<&str>,
         report_path: Option<&str>,
+        close_delay_ms: i64,
     ) -> Result<(), StoreError> {
         if outcome != "succeeded" && outcome != "failed" {
             return Err(StoreError::Invalid(format!("unknown outcome {outcome}")));
@@ -167,8 +170,9 @@ impl Store {
             }
             let now = now_ms();
             tx.execute(
-                "UPDATE dispatches SET status = ?2, settled_at = ?3, summary = ?4, report_path = ?5 WHERE id = ?1",
-                params![id, outcome, now, summary, report_path],
+                "UPDATE dispatches SET status = ?2, settled_at = ?3, summary = ?4, report_path = ?5,
+                 close_at = CASE WHEN keep_open = 0 THEN ?3 + ?6 END WHERE id = ?1",
+                params![id, outcome, now, summary, report_path, close_delay_ms],
             )?;
             let task_status = if outcome == "succeeded" {
                 "completed"
@@ -227,12 +231,40 @@ impl Store {
         })
     }
 
+    /// Pane is no longer wanted open: scheduled to close and not yet closed. `keep_open` panes never are.
+    pub fn due_closes(&self, run_id: &str, now: i64) -> Result<Vec<Dispatch>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM dispatches
+             WHERE run_id = ?1 AND close_at <= ?2 AND closed_at IS NULL AND keep_open = 0 AND handle IS NOT NULL
+             ORDER BY close_at, rowid"
+        ))?;
+        let rows = stmt.query_map(params![run_id, now], dispatch_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Keeps the pane open from now on: cancels a scheduled close.
+    pub fn set_keep_open(&mut self, id: &str) -> Result<Dispatch, StoreError> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE dispatches SET keep_open = 1, close_at = NULL WHERE id = ?1",
+                [id],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound(format!("dispatch {id}")));
+            }
+            Ok(())
+        })?;
+        self.get_dispatch(id)
+    }
+
     /// Records a driver status for a running dispatch. A status equal to `last_status` is a no-op.
-    /// Returns the message posted to the coordinator, if the status needs its attention.
+    /// Returns the message posted to the coordinator, if the status needs its attention. `Exited`
+    /// settles the dispatch, so it schedules the pane close like `settle_dispatch` does.
     pub fn apply_status(
         &mut self,
         id: &str,
         status: &WorkerStatus,
+        close_delay_ms: i64,
     ) -> Result<Option<i64>, StoreError> {
         let encoded =
             serde_json::to_string(status).map_err(|e| StoreError::Invalid(e.to_string()))?;
@@ -263,8 +295,9 @@ impl Store {
                     // Settle here so later events for this dispatch are ignored.
                     let now = now_ms();
                     tx.execute(
-                        "UPDATE dispatches SET status = 'failed', settled_at = ?2 WHERE id = ?1",
-                        params![id, now],
+                        "UPDATE dispatches SET status = 'failed', settled_at = ?2,
+                         close_at = CASE WHEN keep_open = 0 THEN ?2 + ?3 END WHERE id = ?1",
+                        params![id, now, close_delay_ms],
                     )?;
                     tx.execute(
                         "UPDATE tasks SET status = 'failed', updated_at = ?2
@@ -274,7 +307,7 @@ impl Store {
                     (
                         "escalation",
                         "worker exited without reporting".to_string(),
-                        format!("dispatch {id} exited ({encoded}) without running orch done"),
+                        format!("dispatch {id} {status} without running orch done"),
                     )
                 }
                 WorkerStatus::Blocked { kind, msg } => {

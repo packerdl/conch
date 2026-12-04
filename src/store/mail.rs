@@ -4,8 +4,7 @@ use super::{Store, now_ms};
 use crate::error::StoreError;
 use crate::model::{MESSAGE_TYPES, Message};
 
-const COLS: &str =
-    "id, run_id, from_addr, to_addr, type, subject, body, reply_to, created_at, read_at";
+const COLS: &str = "id, run_id, from_addr, to_addr, type, subject, body, reply_to, created_at, delivered_at, read_at";
 
 fn message_from(r: &Row) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -18,6 +17,7 @@ fn message_from(r: &Row) -> rusqlite::Result<Message> {
         body: r.get("body")?,
         reply_to: r.get("reply_to")?,
         created_at: r.get("created_at")?,
+        delivered_at: r.get("delivered_at")?,
         read_at: r.get("read_at")?,
     })
 }
@@ -115,12 +115,55 @@ impl Store {
             let now = now_ms();
             for m in &mut msgs {
                 tx.execute(
-                    "UPDATE messages SET read_at = ?2 WHERE id = ?1",
+                    "UPDATE messages SET read_at = ?2, delivered_at = COALESCE(delivered_at, ?2) WHERE id = ?1",
                     params![m.id, now],
                 )?;
                 m.read_at = Some(now);
+                m.delivered_at.get_or_insert(now);
             }
             Ok(msgs)
+        })
+    }
+
+    /// Every message to `addr`, oldest first, read or not.
+    pub fn list_messages(&self, addr: &str) -> Result<Vec<Message>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM messages WHERE to_addr = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([addr], message_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Messages for a worker that were neither typed into its terminal nor read by it.
+    pub fn undelivered(&self, dispatch_id: &str) -> Result<Vec<Message>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM messages
+             WHERE to_addr = ?1 AND delivered_at IS NULL AND read_at IS NULL ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([format!("dispatch:{dispatch_id}")], message_from)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Undelivered messages addressed to the run's running workers.
+    pub fn undelivered_to_workers(&self, run_id: &str) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN dispatches d ON m.to_addr = 'dispatch:' || d.id
+             WHERE m.run_id = ?1 AND d.status = 'running' AND m.delivered_at IS NULL AND m.read_at IS NULL",
+            [run_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    pub fn mark_delivered(&mut self, ids: &[i64]) -> Result<(), StoreError> {
+        self.write(|tx| {
+            for id in ids {
+                tx.execute(
+                    "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?2) WHERE id = ?1",
+                    params![id, now_ms()],
+                )?;
+            }
+            Ok(())
         })
     }
 }

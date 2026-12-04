@@ -9,7 +9,8 @@ being tied to a terminal app: terminal control lives behind a swappable `Driver`
 
 - `model` + `store`: runs, tasks and their dependencies, dispatches, the mailbox, gates. SQLite. Never imports `driver`.
 - `driver`: the `Driver` trait plus implementations (`rex`, `mock`). Depends on `model` only.
-- `cmd` + `wait`: the verbs. The only code that sees both the store and a driver.
+- `cmd`, `wait`, `reap`, `delivery`: the verbs and the helpers behind them (blocking wait, delayed pane close,
+  typing messages into workers). The only code that sees both the store and a driver.
 - `skills/orch/SKILL.md`: teaches agents the verbs and conventions. Mentions no driver.
 
 ## Driver contract
@@ -24,6 +25,7 @@ pub trait Driver {
     fn send(&self, h: &Handle, text: &str) -> Result<(), DriverError>;   // types text and submits it
     fn read(&self, h: &Handle, lines: usize) -> Result<String, DriverError>;
     fn stop(&self, h: &Handle) -> Result<(), DriverError>;
+    fn focused(&self, h: &Handle) -> Result<bool, DriverError>; // is a person looking at the pane; default Ok(false)
     fn status(&self, h: &Handle) -> Result<WorkerStatus, DriverError>; // current status, for polling and dedupe
     fn events(&self, handles: &[Handle], tx: Sender<(Handle, WorkerStatus)>) -> Result<(), DriverError>; // blocks; run on a thread
 }
@@ -57,8 +59,9 @@ Task status: `pending`, `dispatched`, `completed`, `failed`, `cancelled`. A task
 Dispatch status: `running`, `succeeded`, `failed`, `stopped`. Dispatches keep `last_status` (the last
 driver status seen, stored as encoded JSON and emitted as a JSON value) to dedupe events, and `retry_of`.
 They also record `worktree` (the directory the worker ran in, always set), `keep_open`, `summary` and
-`report_path` (from `orch done`), `started_at`/`settled_at`, and `closed_at` (when orch closed the pane).
-A pane is open while the dispatch has a handle and no `closed_at`.
+`report_path` (from `orch done`), `started_at`/`settled_at`, `close_at` (when the pane is due to close) and
+`closed_at` (when orch closed it). A pane is open while the dispatch has a handle and no `closed_at`.
+Messages record `created_at`, `delivered_at` (typed into the worker's terminal, or read by the recipient) and `read_at`.
 
 A task only counts as ready while its run is `active`.
 
@@ -70,28 +73,35 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, a
 | Verb | Does |
 |---|---|
 | `run-create --objective` | Creates an active run, prints its id |
-| `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates and unread coordinator messages |
-| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed |
+| `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates, unread coordinator messages and messages not yet delivered to running workers |
+| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. `--force` lists the workers it stopped and the tasks it cancelled. Worktrees and `orch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
 | `task-create --title --spec/--spec-file [--deps a,b] [--parent]` | |
-| `task-list [--ready] [--status]` | |
+| `task-list [--ready] [--status]` | A pending task held by a gate shows as `pending (gated)`, JSON has `gated: true` |
 | `task-update --task [--status] [--note]` | |
-| `worker-start (--task \| --spec \| --spec-file) --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, refuses if not ready, resolves the worktree (`current` is the caller's cwd, `new` creates a git worktree, `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver, records the dispatch with its worktree, marks the task `dispatched` |
-| `worker-list`, `worker-show --dispatch` | Include live `driver_status` for running workers. Settled workers show whether the pane is open or closed. `worker-show` also prints task, worktree, branch, duration, summary and report path |
-| `worker-read --dispatch [--lines] [--raw]` | Human output drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything |
-| `worker-stop --dispatch` | Closes the pane through the driver. A running dispatch becomes `stopped` and its task returns to `pending`. A settled dispatch keeps its status. Exit 5 if the pane is already closed |
-| `send --to <addr> --type <t> [--subject] (--body \| --body-file)` | Message types: `status`, `question`, `reply`, `worker_done`, `escalation`, `note` |
+| `worker-start (--task \| --spec \| --spec-file) --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, refuses if not ready, resolves the worktree (`current` is the caller's cwd, `new` creates a git worktree, `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched` |
+| `worker-list`, `worker-show --dispatch` | Include live `driver_status` for running workers. Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path |
+| `worker-read --dispatch [--lines] [--raw]` | Human output trims trailing whitespace, drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything |
+| `worker-stop --dispatch` | Closes the pane through the driver now. A running dispatch becomes `stopped` (task back to `pending`) and prints `<id> stopped, pane closed`. A settled dispatch keeps its status and prints `<id> pane closed`. Exit 5 if the pane is already closed |
+| `worker-keep-open --dispatch` | Sets `keep_open` and clears `close_at`, on a running or settled worker. Exit 5 if the pane is already closed |
+| `worker-reap --dispatch` | Hidden. The detached reaper, see Delayed pane close |
+| `send --to <addr> --type <t> [--subject] (--body \| --body-file)` | Message types: `status`, `question`, `reply`, `worker_done`, `escalation`, `note`. To `dispatch:<id>` it is delivered like a reply, see Message delivery |
+| `inbox [--to <addr>]` | Lists every message to an address (default: the caller's mailbox), read or not, with created, delivered and read times |
 | `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done`, settles the dispatch and task, storing `--summary` and `--report` (made absolute) on the dispatch |
 | `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
-| `reply --id <msg> --body` | Sends `reply` to the asker and nudges its worker via the driver |
-| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. For a coordinator, each returned `worker_done` closes that worker's pane through `driver.stop` unless the dispatch has `keep_open` or the call used `--peek`. A failing stop is logged to stderr and is not fatal |
+| `reply --id <msg> --body` | Sends `reply` to the asker and delivers it to its worker like `send` |
+| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes |
 | `gate-create --task --question --options a,b`, `gate-resolve --gate --choice`, `gate-list` | |
 
 ### Agents
 
 Built-in agent table maps a name to an argv template with a `{prompt_file}` placeholder. Override with
 `ORCH_AGENT_<NAME>` (a shell-split string). Initial entries: `claude`, `opencode`, `pi`, `codex`.
-The prompt file contains a preamble (task id, dispatch id, how to use `orch ask` and `orch done`, the
-rule that a failing check is still reported, never claim success without evidence) and the task spec.
+Templates take two placeholders: `{prompt}`, the full prompt text as one argv element, and `{prompt_file}`, the
+path of the file the prompt is also written to for the record. Built-ins use `{prompt}` (`claude {prompt}`,
+`opencode --prompt {prompt}`, `pi {prompt}`, `codex {prompt}`), so the prompt is the agent's first message.
+The prompt contains a preamble (task id, dispatch id, how to use `orch ask`, `orch check` before `orch done`,
+what `--report` is, the rule that a failing check is still reported, never claim success without evidence)
+and the task spec.
 
 ### Waking the coordinator
 
@@ -101,18 +111,40 @@ rule that a failing check is still reported, never claim success without evidenc
 2. For a coordinator, runs `driver.events()` on a thread for the run's `running` dispatches. Each status
    that differs from `last_status` becomes a message to `run:<id>`. `Done` becomes `status`, because
    harnesses report it at the end of every turn. `Exited` without a prior `worker_done` becomes
-   `escalation` and marks the dispatch and task `failed`. `Blocked` becomes `question` with the driver's
+   `escalation` ("exited with code N", or "exited") and marks the dispatch and task `failed`, with a pane close scheduled. `Blocked` becomes `question` with the driver's
    message, `Error` becomes `escalation`. `Idle` and `Working` only update `last_status`.
    Before streaming, it reads `driver.status()` for each running dispatch so changes made while nobody
    was waiting are not lost.
-3. Returns as soon as at least one message exists, or exits 4 on timeout.
+3. Whenever a dispatch's status is `Idle`, `Done` or `Blocked` it also delivers that worker's undelivered
+   messages (see Message delivery). Overdue panes are closed on every iteration.
+4. Returns as soon as at least one message exists, or exits 4 on timeout.
 
-### Reply delivery
+### Message delivery
 
-`reply` stores the message, then, if the target dispatch is running and its driver status is `Idle`,
-`Done` or `Blocked`, sends `Reply to your question: <body>` when the body is under 1 KB, else
-`You have new orch messages. Run: orch check`. If the worker is `Working`, the message waits; the worker
-sees it the next time it runs `orch check`.
+`send` to `dispatch:<id>` and `reply` store the message, then try to deliver it: if the dispatch is running
+and its driver status is `Idle`, `Done` or `Blocked`, the text is typed in and `delivered_at` is set. A short
+single line body goes inline (`Reply to your question: <body>` for a reply, `Note from <sender>: <body>`
+otherwise), anything else becomes `You have new orch messages. Run: orch check`. A `Working` worker keeps the
+message pending (`delivered_at` NULL). The coordinator's `check --wait` retries whenever it sees such a worker
+turn `Idle`, `Done` or `Blocked`, so a note reaches a busy worker at its next turn end while a coordinator
+waits. The worker reading a message with `orch check` sets `read_at` and, if still empty, `delivered_at`.
+
+### Delayed pane close
+
+When a dispatch settles (`orch done`, or an `Exited` escalation) `close_at = settled_at + delay`, with the
+delay from `ORCH_CLOSE_DELAY` seconds (default 120, 0 closes at once). `keep_open` dispatches never get a
+`close_at`. Finished panes stay up for that long so the coordinator or the user can look or take over.
+Failed workers follow the same rule.
+
+- No daemon: settling spawns a detached `orch worker-reap --dispatch <id>` (own process group, no stdio, so
+  closing the worker's own pane does not kill it). It sleeps until `close_at`, then closes the pane if still due.
+- Backstop: `check`, `worker-list`, `worker-show` and `run-show` close any pane whose `close_at` has passed.
+- Taking control cancels the close: before closing, the driver is asked `focused`. If a person is looking at the
+  pane, `keep_open` is set and the pane stays. The Rex driver says yes when the block is the focused block of
+  the active window and the Rex app is attached to the session. The app attaches to every session, so a pane
+  focused in a background session also counts.
+- `worker-keep-open` sets `keep_open` and clears `close_at` explicitly.
+- Worktrees and `orch/<dispatch>` branches are never removed by orch.
 
 ## Not in v1
 

@@ -88,7 +88,7 @@ pub fn execute(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::RunCreate { objective } => run::create(&mut ctx, &objective),
         Command::RunList => run::list(&ctx),
-        Command::RunShow => run::show(&ctx),
+        Command::RunShow => run::show(&mut ctx),
         Command::RunClose { force } => run::close(&mut ctx, force),
         Command::TaskCreate(a) => task::create(&mut ctx, a),
         Command::TaskList { ready, status } => task::list(&ctx, ready, status.as_deref()),
@@ -96,14 +96,17 @@ pub fn execute(cli: Cli) -> anyhow::Result<()> {
             task::update(&mut ctx, &task, status.as_deref(), note.as_deref())
         }
         Command::WorkerStart(a) => worker::start(&mut ctx, a),
-        Command::WorkerList => worker::list(&ctx),
-        Command::WorkerShow { dispatch } => worker::show(&ctx, &dispatch),
+        Command::WorkerList => worker::list(&mut ctx),
+        Command::WorkerShow { dispatch } => worker::show(&mut ctx, &dispatch),
         Command::WorkerRead {
             dispatch,
             lines,
             raw,
         } => worker::read(&ctx, &dispatch, lines, raw),
         Command::WorkerStop { dispatch } => worker::stop(&mut ctx, &dispatch),
+        Command::WorkerKeepOpen { dispatch } => worker::keep_open(&mut ctx, &dispatch),
+        Command::WorkerReap { dispatch } => worker::reaper(&mut ctx, &dispatch),
+        Command::Inbox { to } => mail::inbox(&ctx, to.as_deref()),
         Command::Send(a) => mail::send(&mut ctx, a),
         Command::Done {
             outcome,

@@ -21,6 +21,9 @@ pub struct MockState {
     pub sent: Vec<Sent>,
     pub statuses: BTreeMap<String, WorkerStatus>,
     pub stopped: Vec<String>,
+    /// Handles whose pane a person is looking at.
+    #[serde(default)]
+    pub focused: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +126,12 @@ impl Driver for MockDriver {
         st.statuses
             .insert(h.0.clone(), WorkerStatus::Exited { code: None });
         st.save(&self.dir)
+    }
+
+    fn focused(&self, h: &Handle) -> Result<bool, DriverError> {
+        let st = MockState::load(&self.dir)?;
+        Self::known(&st, h)?;
+        Ok(st.focused.contains(&h.0))
     }
 
     fn status(&self, h: &Handle) -> Result<WorkerStatus, DriverError> {

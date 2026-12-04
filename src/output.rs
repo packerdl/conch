@@ -10,6 +10,15 @@ pub fn emit<T: Serialize>(json: bool, value: &T, human: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// "5s ago", "3m ago", "2h ago" for an age in milliseconds.
+pub fn fmt_ago(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s @ 0..=59 => format!("{s}s ago"),
+        s @ 60..=3599 => format!("{}m ago", s / 60),
+        s => format!("{}h ago", s / 3600),
+    }
+}
+
 /// Left-aligned table with a header row, or `empty` when there are no rows.
 pub fn table(header: &[&str], rows: &[Vec<String>], empty: &str) -> String {
     if rows.is_empty() {

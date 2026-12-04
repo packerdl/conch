@@ -4,7 +4,9 @@ use super::{Store, new_id, now_ms};
 use crate::error::StoreError;
 use crate::model::{TASK_STATUSES, Task};
 
-const COLS: &str = "id, run_id, parent_id, title, spec, status, note, created_at, updated_at";
+const COLS: &str =
+    "t.id, t.run_id, t.parent_id, t.title, t.spec, t.status, t.note, t.created_at, t.updated_at,
+    EXISTS (SELECT 1 FROM gates g WHERE g.task_id = t.id AND g.status = 'pending') AS gated";
 
 /// A task is ready when its run is active, it is pending, all deps completed, and no pending gate.
 pub(super) const READY: &str = "t.status = 'pending'
@@ -23,6 +25,7 @@ fn task_from(r: &Row) -> rusqlite::Result<Task> {
         status: r.get("status")?,
         note: r.get("note")?,
         deps: vec![],
+        gated: r.get("gated")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
@@ -81,7 +84,7 @@ impl Store {
         let mut t = self
             .conn
             .query_row(
-                &format!("SELECT {COLS} FROM tasks WHERE id = ?1"),
+                &format!("SELECT {COLS} FROM tasks t WHERE t.id = ?1"),
                 [id],
                 task_from,
             )

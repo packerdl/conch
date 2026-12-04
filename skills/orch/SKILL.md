@@ -18,9 +18,11 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
 - If you are blocked on a decision only the coordinator can make, run
   `orch ask --question "<one specific question>" [--options a,b]`, then end your turn. The answer is typed
   into your session. If you are told you have messages, run `orch check`.
+- Run `orch check` before `orch done`, the coordinator may have sent you notes.
 - When finished, always run exactly one of:
   - `orch done --outcome succeeded --summary "<what changed, with evidence>" [--report <path>]`
   - `orch done --outcome failed --summary "<what failed and why>"`
+- `--report` is the path of a markdown write-up with details for the coordinator, not a code file.
 - Evidence means commands you ran and their results. A failing test or check is still reported honestly.
   Never claim success you did not verify.
 - Do not merge, push, or delete branches unless your task says to.
@@ -42,24 +44,29 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
    or a worker's status changes. Never write sleep loops or watch scripts.
 5. Handle what arrives:
    - `question`: answer with `orch reply --id <message id> --body "<answer>"`.
-   - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. Its pane is
-     closed once `check` has reported it. Pass `--keep-open` to `worker-start` to inspect the pane afterwards.
+   - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. A finished
+     worker's pane stays open for 2 minutes (`ORCH_CLOSE_DELAY` seconds), so you or the user can look or take
+     over. Focusing the pane, or `orch worker-keep-open --dispatch <id>`, keeps it open for good, and
+     `worker-start --keep-open` never closes it. Failed workers follow the same rule.
    - `status` (a worker ended a turn without reporting): `orch worker-read --dispatch <id>` to see why,
-     then reply, or `orch send --to dispatch:<id> --type note --body "<nudge>"`.
+     then reply, or `orch send --to dispatch:<id> --type note --body "<nudge>"`. A note is typed into an idle
+     worker at once. A busy worker gets it at its next turn end, but only while you are in `check --wait`.
+     `orch inbox --to dispatch:<id>` shows when each message was delivered and read.
    - `escalation` (a worker exited or errored): read its output, then fix the spec and retry with
      `orch task-update --task <id> --status pending` and `orch worker-start --task <id> ...`.
 6. Use a gate when the user must decide before a task can run:
    `orch gate-create --task <id> --question "<q>" --options a,b`, then `orch gate-resolve --gate <id> --choice a`.
 7. `orch worker-stop --dispatch <id>` stops a running worker, and also closes the pane of a settled one
-   (its status stays). `orch run-close` closes every open pane and refuses while tasks are pending or
-   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks.
+   now (its status stays). `orch run-close` closes every open pane and refuses while tasks are pending or
+   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks, and lists them.
+   Worktrees and `orch/<dispatch>` branches remain after `run-close`. Merging or removing them is your call.
 
 A worker's `succeeded` is a claim, not proof. Check its evidence, or start a reviewer task on another
 agent, before telling the user the work is done.
 
 ## Inspecting
 
-`orch run-show` (task, worker, gate and unread counts), `orch task-list`, `orch worker-list`, `orch worker-show --dispatch <id>`,
+`orch run-show` (task, worker, gate, unread and undelivered counts), `orch task-list` (marks gated tasks), `orch worker-list`, `orch worker-show --dispatch <id>`,
 `orch worker-read --dispatch <id> [--lines 80] [--raw]`, `orch gate-list`.
 
 Agent commands can be overridden with `ORCH_AGENT_<NAME>` (for example `ORCH_AGENT_PI`), using

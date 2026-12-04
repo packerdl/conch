@@ -113,6 +113,20 @@ fn parse_event(line: &str) -> Option<(String, WorkerStatus)> {
     Some((block, status))
 }
 
+/// True when `block` is the focused block of the active window and an app client views the session.
+fn is_focused(inspect: &Value, block: &str) -> bool {
+    let active = inspect["active_window_id"].as_str();
+    let on_screen = inspect["windows"].as_array().is_some_and(|ws| {
+        ws.iter().any(|w| {
+            w["window_id"].as_str() == active && w["focused_block_id"].as_str() == Some(block)
+        })
+    });
+    let viewed = inspect["clients"]
+        .as_array()
+        .is_some_and(|cs| cs.iter().any(|c| c["info"]["kind"] == "app"));
+    on_screen && viewed
+}
+
 /// `rex events` ignores a closed stdout until its next event, so a plain child would be orphaned when
 /// `orch` exits. This wrapper runs it next to a `cat` on our stdin pipe and kills it when that pipe closes.
 const EVENTS_SH: &str = r#"rex events -s "$1" --json & p=$!; exec 3<&0; (cat <&3 >/dev/null; kill $p) >/dev/null 2>&1 & wait $p"#;
@@ -191,6 +205,14 @@ impl Driver for RexDriver {
     fn stop(&self, h: &Handle) -> Result<(), DriverError> {
         let session = session()?;
         rex(&["block", "close", "-s", &session, block_of(h)?], None).map(drop)
+    }
+
+    /// Focused block of the session's active window, with the Rex app attached. The app attaches to every
+    /// session, so a pane focused in a background tab also counts.
+    fn focused(&self, h: &Handle) -> Result<bool, DriverError> {
+        let out = rex(&["session", "inspect", &session()?, "--json"], None)?;
+        let v: Value = serde_json::from_str(&out).map_err(failed)?;
+        Ok(is_focused(&v, block_of(h)?))
     }
 
     fn status(&self, h: &Handle) -> Result<WorkerStatus, DriverError> {
@@ -289,6 +311,21 @@ mod tests {
         format!(
             r#"{{"type":"session_event","payload":{{"session_id":"s","event":{{"type":"block_event","payload":{{"block_id":"block:1","name":"{name}","payload":{payload}}}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn focus_needs_active_window_focus_and_an_app_client() {
+        let inspect = |active: &str, focused: &str, kind: &str| {
+            serde_json::json!({
+                "active_window_id": active,
+                "windows": [{"window_id": "w1", "focused_block_id": focused}],
+                "clients": [{"info": {"kind": kind}}],
+            })
+        };
+        assert!(is_focused(&inspect("w1", "b1", "app"), "b1"));
+        assert!(!is_focused(&inspect("w1", "b2", "app"), "b1"));
+        assert!(!is_focused(&inspect("w2", "b1", "app"), "b1"));
+        assert!(!is_focused(&inspect("w1", "b1", "cli"), "b1"));
     }
 
     #[test]
