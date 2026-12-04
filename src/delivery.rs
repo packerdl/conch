@@ -1,5 +1,6 @@
 //! Typing pending messages into a worker's terminal once it is waiting for input.
 use crate::driver::{self, Handle, WorkerStatus};
+use crate::error::pane_gone;
 use crate::model::Message;
 use crate::store::Store;
 
@@ -35,9 +36,10 @@ pub fn deliver(store: &mut Store, dispatch_id: &str) -> anyhow::Result<bool> {
     };
     let drv = driver::select(&d.driver)?;
     if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } =
-        drv.status(&h)?
+        drv.status(&h).map_err(|e| pane_gone(dispatch_id, e))?
     {
-        drv.send(&h, &text(&pending))?;
+        drv.send(&h, &text(&pending))
+            .map_err(|e| pane_gone(dispatch_id, e))?;
         let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
         store.mark_delivered(&ids)?;
         return Ok(true);

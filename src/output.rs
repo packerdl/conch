@@ -45,3 +45,21 @@ pub fn table(header: &[&str], rows: &[Vec<String>], empty: &str) -> String {
     );
     out.join("\n")
 }
+
+/// `s` cut at a word boundary with a trailing ellipsis when it is longer than `max` characters.
+pub fn truncate_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max.saturating_sub(1)).collect();
+    // Keep the whole head when the cut already falls on a word boundary.
+    let at_boundary = s
+        .chars()
+        .nth(head.chars().count())
+        .is_some_and(char::is_whitespace);
+    let cut = match head.rfind(char::is_whitespace) {
+        Some(i) if !at_boundary => &head[..i],
+        _ => &head,
+    };
+    format!("{}\u{2026}", cut.trim_end())
+}

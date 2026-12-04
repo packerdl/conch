@@ -7,9 +7,9 @@ use serde::Serialize;
 use super::{Ctx, driver_by_name, read_text};
 use crate::cli::{WorkerStart, Worktree};
 use crate::driver::{Driver, Handle, SpawnSpec, WorkerStatus};
-use crate::error::StoreError;
+use crate::error::{CliError, StoreError, pane_gone};
 use crate::model::{Dispatch, Task};
-use crate::output::{emit, table};
+use crate::output::{emit, table, truncate_words};
 use crate::store::now_ms;
 use crate::{agents, reap};
 
@@ -19,6 +19,9 @@ struct View {
     #[serde(flatten)]
     dispatch: Dispatch,
     driver_status: Option<WorkerStatus>,
+    /// Exact prompt text, only with `worker-show --prompt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
     /// Elapsed time from spawn to settle, or to now while running.
     duration_ms: Option<i64>,
 }
@@ -64,6 +67,7 @@ fn view(d: Dispatch) -> View {
         duration_ms: duration_ms(&d),
         dispatch: d,
         driver_status,
+        prompt: None,
     }
 }
 
@@ -121,7 +125,7 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
          Task id: {task_id}\nDispatch id: {dispatch_id}\nTitle: {title}\n\n\
          How to work:\n\
          - Ask the coordinator when you are blocked or need a decision: orch ask --question \"...\" [--options a,b]\n\
-         - Then run orch check --wait to receive the reply.\n\
+         - Then end your turn. The answer is typed into your session. If told you have messages, run orch check.\n\
          - Before you finish, run orch check in case the coordinator sent you notes.\n\
          - When you are finished, run: orch done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
            --report is the path of a markdown write-up with details, not a code file.\n\
@@ -164,7 +168,10 @@ fn spawn(
             ("ORCH_TASK".into(), task.id.clone()),
             ("ORCH_DB".into(), ctx.db_path.to_string_lossy().into_owned()),
         ],
-        label: a.name.clone().unwrap_or_else(|| task.title.clone()),
+        label: a
+            .name
+            .clone()
+            .unwrap_or_else(|| truncate_words(&task.title, 60)),
     };
     // No store transaction is open here.
     let handle = driver.spawn(&spec)?;
@@ -188,14 +195,8 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
         }
         None => {
             let spec = read_text(a.spec.clone(), a.spec_file.as_deref())?;
-            let title: String = spec
-                .lines()
-                .next()
-                .unwrap_or("task")
-                .chars()
-                .take(60)
-                .collect();
-            ctx.store.create_task(&run, &title, &spec, &[], None)?
+            let title = spec.lines().next().unwrap_or("task").trim();
+            ctx.store.create_task(&run, title, &spec, &[], None)?
         }
     };
     // Resolved before claiming the task so a bad `dispatch:<id>` leaves no failed dispatch behind.
@@ -295,11 +296,25 @@ fn detail(ctx: &Ctx, v: &View) -> anyhow::Result<String> {
     Ok(out.join("\n"))
 }
 
-pub fn show(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
+pub fn show(ctx: &mut Ctx, id: &str, with_prompt: bool) -> anyhow::Result<()> {
     let run = ctx.store.get_dispatch(id)?.run_id;
     reap::reap_due(&mut ctx.store, &run);
-    let v = view(ctx.store.get_dispatch(id)?);
-    emit(ctx.json, &v, &detail(ctx, &v)?)
+    let mut v = view(ctx.store.get_dispatch(id)?);
+    if !with_prompt {
+        return emit(ctx.json, &v, &detail(ctx, &v)?);
+    }
+    let file = v.dispatch.prompt_file.clone();
+    let text = file
+        .as_deref()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .ok_or_else(|| StoreError::NotFound(format!("prompt file of dispatch {id}")))?;
+    if ctx.json {
+        v.prompt = Some(text);
+        return emit(true, &v, "");
+    }
+    // The prompt is printed as is, so the output is byte for byte what the worker was sent.
+    print!("{text}");
+    Ok(())
 }
 
 fn handle_of(d: &Dispatch) -> anyhow::Result<Handle> {
@@ -332,7 +347,12 @@ fn clean(out: &str) -> String {
 
 pub fn read(ctx: &Ctx, id: &str, lines: usize, raw: bool) -> anyhow::Result<()> {
     let d = ctx.store.get_dispatch(id)?;
-    let out = driver_by_name(&d.driver)?.read(&handle_of(&d)?, lines)?;
+    if d.closed_at.is_some() {
+        return Err(CliError::PaneClosed(id.to_string()).into());
+    }
+    let out = driver_by_name(&d.driver)?
+        .read(&handle_of(&d)?, lines)
+        .map_err(|e| pane_gone(id, e))?;
     let human = if raw { out.clone() } else { clean(&out) };
     emit(ctx.json, &serde_json::json!({ "output": out }), &human)
 }
@@ -371,6 +391,7 @@ pub fn stop(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
         duration_ms: duration_ms(&d),
         dispatch: d,
         driver_status: None,
+        prompt: None,
     };
     emit(ctx.json, &v, &format!("{id} {what}"))
 }

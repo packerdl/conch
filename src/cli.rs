@@ -69,6 +69,9 @@ pub enum Command {
         /// Dispatch id
         #[arg(long)]
         dispatch: String,
+        /// Print the exact prompt text orch sent to the worker instead
+        #[arg(long)]
+        prompt: bool,
     },
     /// Print the tail of a worker's terminal
     WorkerRead {

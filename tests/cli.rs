@@ -437,17 +437,22 @@ fn exited_worker_escalates_in_plain_words_and_schedules_close() {
         .iter()
         .map(|m| s(m, "body"))
         .collect();
+    let keep = |id: &str| {
+        format!("pane closes in 3600s; keep it with: orch worker-keep-open --dispatch {id}")
+    };
     assert!(
         bodies.contains(&format!(
-            "dispatch {} exited with code 3 without running orch done",
-            s(&a, "id")
+            "dispatch {} exited with code 3 without running orch done\n{}",
+            s(&a, "id"),
+            keep(&s(&a, "id"))
         )),
         "{bodies:?}"
     );
     assert!(
         bodies.contains(&format!(
-            "dispatch {} exited without running orch done",
-            s(&b, "id")
+            "dispatch {} exited without running orch done\n{}",
+            s(&b, "id"),
+            keep(&s(&b, "id"))
         )),
         "{bodies:?}"
     );
@@ -963,4 +968,150 @@ fn subcommand_help_lists_command_options_before_global_ones() {
     assert!(at("--keep-open") < at("Global options"), "{help}");
     assert!(at("Global options") < at("--json"), "{help}");
     assert!(at("Global options") < at("--run"), "{help}");
+}
+
+/// Removes the handle from the mock, so the driver reports the pane as gone.
+fn forget_pane(env: &Env, d: &Value) {
+    let mut st = env.mock();
+    st.spawned.retain(|x| x.handle != s(d, "handle"));
+    st.save(&env.mock_dir()).unwrap();
+}
+
+#[test]
+fn worker_read_on_a_closed_pane_says_so() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    let c = env.start(&[]);
+    env.done_delay(&a, "0");
+    env.wait_for(&a, "pane close", |v| v["closed_at"].is_i64());
+    forget_pane(&env, &b);
+    for (d, closed_by_orch) in [(&a, true), (&b, false)] {
+        let id = s(d, "id");
+        let out = env
+            .cmd(&["worker-read", "--dispatch", &id])
+            .assert()
+            .code(3)
+            .get_output()
+            .clone();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            err.trim(),
+            format!("orch: {id} pane closed"),
+            "{closed_by_orch}"
+        );
+    }
+    // An open pane still reads.
+    env.cmd(&["worker-read", "--dispatch", &s(&c, "id")])
+        .assert()
+        .success();
+    // Stop and keep-open on an orch-closed pane stay plain conflicts.
+    for verb in ["worker-stop", "worker-keep-open"] {
+        let err = env
+            .cmd(&[verb, "--dispatch", &s(&a, "id")])
+            .assert()
+            .code(5)
+            .get_output()
+            .stderr
+            .clone();
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("pane already closed") && !err.contains("driver"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn delivery_to_a_vanished_pane_says_pane_closed() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    forget_pane(&env, &a);
+    let to = format!("dispatch:{}", s(&a, "id"));
+    let err = env
+        .cmd(&["send", "--to", &to, "--type", "note", "--body", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.contains("pane closed") && !err.contains("driver not found"),
+        "{err}"
+    );
+}
+
+#[test]
+fn settle_messages_end_with_the_pane_fate() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&["--keep-open"]);
+    env.done_delay(&a, "120");
+    env.done(&b, &[]);
+    let out = env.json(&["check"]);
+    let body_of = |d: &Value| {
+        out.as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["from_addr"] == format!("dispatch:{}", s(d, "id")))
+            .map(|m| s(m, "body"))
+            .unwrap()
+    };
+    assert!(
+        body_of(&a).ends_with(&format!(
+            "\npane closes in 120s; keep it with: orch worker-keep-open --dispatch {}",
+            s(&a, "id")
+        )),
+        "{}",
+        body_of(&a)
+    );
+    assert!(body_of(&b).ends_with("\npane kept open"), "{}", body_of(&b));
+}
+
+#[test]
+fn worker_show_prompt_prints_the_exact_prompt() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let id = s(&a, "id");
+    let sent = env.mock().spawned[0].spec.argv[1].clone();
+    let out = env.text(&["worker-show", "--dispatch", &id, "--prompt"]);
+    assert_eq!(out, sent);
+    let v = env.json(&["worker-show", "--dispatch", &id, "--prompt"]);
+    assert_eq!(s(&v, "prompt"), sent);
+    assert!(env.show(&a).get("prompt").is_none());
+    let file = env.dir.path().join("prompts").join(format!("{id}.md"));
+    std::fs::remove_file(file).unwrap();
+    env.cmd(&["worker-show", "--dispatch", &id, "--prompt"])
+        .assert()
+        .code(3);
+}
+
+#[test]
+fn titles_are_whole_in_worker_show_and_cut_at_words_in_tables() {
+    let mut env = Env::new();
+    env.run();
+    let title =
+        "Create mathutil.py with an add function and a unittest file test_mathutil.py covering it";
+    let a = env.json(&[
+        "worker-start",
+        "--spec",
+        &format!("{title}\nmore"),
+        "--agent",
+        "claude",
+    ]);
+    assert_eq!(s(&env.json(&["task-list"])[0], "title"), title);
+    let human = env.text(&["worker-show", "--dispatch", &s(&a, "id")]);
+    assert!(
+        human.contains(&format!("{} {title}\n", s(&a, "task_id"))),
+        "{human}"
+    );
+    let cut = env.text(&["task-list"]);
+    let cut = cut.lines().nth(1).unwrap();
+    assert!(cut.contains("unittest file\u{2026}"), "{cut}");
+    assert!(!cut.contains("test_mathutil"), "{cut}");
 }

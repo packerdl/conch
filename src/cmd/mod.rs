@@ -97,7 +97,7 @@ pub fn execute(cli: Cli) -> anyhow::Result<()> {
         }
         Command::WorkerStart(a) => worker::start(&mut ctx, a),
         Command::WorkerList => worker::list(&mut ctx),
-        Command::WorkerShow { dispatch } => worker::show(&mut ctx, &dispatch),
+        Command::WorkerShow { dispatch, prompt } => worker::show(&mut ctx, &dispatch, prompt),
         Command::WorkerRead {
             dispatch,
             lines,

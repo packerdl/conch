@@ -1,7 +1,7 @@
 use super::{Ctx, read_text};
 use crate::cli::TaskCreate;
 use crate::model::Task;
-use crate::output::{emit, table};
+use crate::output::{emit, table, truncate_words};
 
 fn line(t: &Task) -> String {
     format!("{} {} {}", t.id, t.status, t.title)
@@ -29,7 +29,7 @@ pub fn list(ctx: &Ctx, ready: bool, status: Option<&str>) -> anyhow::Result<()> 
                 } else {
                     t.status.clone()
                 },
-                t.title.clone(),
+                truncate_words(&t.title, 60),
                 t.deps.join(","),
             ]
         })

@@ -46,8 +46,10 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
    - `question`: answer with `orch reply --id <message id> --body "<answer>"`.
    - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. A finished
      worker's pane stays open for 2 minutes (`ORCH_CLOSE_DELAY` seconds), so you or the user can look or take
-     over. Focusing the pane, or `orch worker-keep-open --dispatch <id>`, keeps it open for good, and
-     `worker-start --keep-open` never closes it. Failed workers follow the same rule.
+     over. The message's last line says how long is left. If you want to inspect a pane, run
+     `orch worker-keep-open --dispatch <id>` right away, before any long `check --wait`. Focusing the pane
+     also keeps it open for good, and `worker-start --keep-open` never closes it. Failed workers follow the
+     same rule.
    - `status` (a worker ended a turn without reporting): `orch worker-read --dispatch <id>` to see why,
      then reply, or `orch send --to dispatch:<id> --type note --body "<nudge>"`. A note is typed into an idle
      worker at once. A busy worker gets it at its next turn end, but only while you are in `check --wait`.
@@ -66,8 +68,8 @@ agent, before telling the user the work is done.
 
 ## Inspecting
 
-`orch run-show` (task, worker, gate, unread and undelivered counts), `orch task-list` (marks gated tasks), `orch worker-list`, `orch worker-show --dispatch <id>`,
-`orch worker-read --dispatch <id> [--lines 80] [--raw]`, `orch gate-list`.
+`orch run-show` (task, worker, gate, unread and undelivered counts), `orch task-list` (marks gated tasks), `orch worker-list`, `orch worker-show --dispatch <id> [--prompt]` (`--prompt` prints the exact prompt text orch sent),
+`orch worker-read --dispatch <id> [--lines 80] [--raw]` (exit 3 `pane closed` once the pane is gone), `orch gate-list`.
 
 Agent commands can be overridden with `ORCH_AGENT_<NAME>` (for example `ORCH_AGENT_PI`), using
 `{prompt_file}` where the prompt file path goes.

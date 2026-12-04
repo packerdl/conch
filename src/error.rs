@@ -34,6 +34,16 @@ pub enum CliError {
     Usage(String),
     #[error("timed out")]
     Timeout,
+    #[error("{0} pane closed")]
+    PaneClosed(String),
+}
+
+/// A driver error for dispatch `id`, where "the driver no longer knows the pane" reads as a closed pane.
+pub fn pane_gone(id: &str, e: DriverError) -> anyhow::Error {
+    match e {
+        DriverError::NotFound(_) => CliError::PaneClosed(id.to_string()).into(),
+        e => e.into(),
+    }
 }
 
 /// Maps an error to the exit codes in the design: 2 usage, 3 not found, 4 timeout, 5 conflict, 1 other.
@@ -50,6 +60,7 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
         return match c {
             CliError::Usage(_) => 2,
             CliError::Timeout => 4,
+            CliError::PaneClosed(_) => 3,
         };
     }
     match e.downcast_ref::<DriverError>() {

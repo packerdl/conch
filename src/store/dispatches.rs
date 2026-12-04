@@ -34,6 +34,20 @@ fn dispatch_from(r: &Row) -> rusqlite::Result<Dispatch> {
     })
 }
 
+/// Last line of a settle message: what will happen to the pane and how to keep it.
+fn pane_note(id: &str, keep_open: bool, close_delay_ms: i64) -> String {
+    if keep_open {
+        "pane kept open".into()
+    } else if close_delay_ms <= 0 {
+        "pane closes now".into()
+    } else {
+        format!(
+            "pane closes in {}s; keep it with: orch worker-keep-open --dispatch {id}",
+            (close_delay_ms + 999) / 1000
+        )
+    }
+}
+
 impl Store {
     /// Claims a ready task: inserts a `running` dispatch (no handle yet) and marks the task `dispatched`.
     /// Runs before the driver spawn so two racing starters cannot both win.
@@ -155,11 +169,11 @@ impl Store {
             return Err(StoreError::Invalid(format!("unknown outcome {outcome}")));
         }
         self.write(|tx| {
-            let (run_id, task_id, status): (String, String, String) = tx
+            let (run_id, task_id, status, keep_open): (String, String, String, bool) = tx
                 .query_row(
-                    "SELECT run_id, task_id, status FROM dispatches WHERE id = ?1",
+                    "SELECT run_id, task_id, status, keep_open FROM dispatches WHERE id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
@@ -192,7 +206,7 @@ impl Store {
                     "worker_done",
                 ),
                 Some(outcome),
-                body,
+                &format!("{body}\n{}", pane_note(id, keep_open, close_delay_ms)),
                 None,
             )?;
             Ok(())
@@ -269,11 +283,11 @@ impl Store {
         let encoded =
             serde_json::to_string(status).map_err(|e| StoreError::Invalid(e.to_string()))?;
         self.write(|tx| {
-            let (run_id, cur, last): (String, String, Option<String>) = tx
+            let (run_id, cur, last, keep_open): (String, String, Option<String>, bool) = tx
                 .query_row(
-                    "SELECT run_id, status, last_status FROM dispatches WHERE id = ?1",
+                    "SELECT run_id, status, last_status, keep_open FROM dispatches WHERE id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
@@ -307,7 +321,10 @@ impl Store {
                     (
                         "escalation",
                         "worker exited without reporting".to_string(),
-                        format!("dispatch {id} {status} without running orch done"),
+                        format!(
+                            "dispatch {id} {status} without running orch done\n{}",
+                            pane_note(id, keep_open, close_delay_ms)
+                        ),
                     )
                 }
                 WorkerStatus::Blocked { kind, msg } => {
