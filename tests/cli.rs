@@ -1281,3 +1281,17 @@ fn run_create_prints_an_export_hint_but_json_is_unchanged() {
     let v = env.json(&["run-create", "--objective", "o"]);
     assert!(v["id"].as_str().unwrap().starts_with("run_") && v.get("export").is_none());
 }
+
+#[test]
+fn worker_start_prints_the_task_title() {
+    let mut env = Env::new();
+    env.run();
+    let out = env.text(&[
+        "worker-start",
+        "--spec",
+        "first line of the spec\nsecond line",
+        "--agent",
+        "claude",
+    ]);
+    assert!(out.contains("\ntitle: first line of the spec"), "{out}");
+}

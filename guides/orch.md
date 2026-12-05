@@ -46,6 +46,7 @@ already set.
 4. Wait without polling: `orch check --wait [--timeout <seconds>]`. It returns when a message arrives
    or a worker's status changes. Never write sleep loops or watch scripts. Workers often take several
    minutes, so a timeout (exit 4, it lists the workers still running) is normal: just wait again.
+   A quick worker can also finish before your timeout, so `check --wait` may return its message first.
 5. Handle what arrives:
    - `question`: answer with `orch reply --id <message id> --body "<answer>"`.
    - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. A worker's
@@ -75,6 +76,8 @@ agent, before telling the user the work is done.
 ## Inspecting
 
 `orch run-show` (task, worker, gate, unread and undelivered counts), `orch task-list` (marks gated tasks), `orch worker-list`, `orch worker-show --dispatch <id> [--prompt]` (`--prompt` prints the exact prompt text orch sent),
+In JSON, `driver_status` is the worker's live status read just now, and `last_status` is the last status
+`check --wait` recorded from driver events. Both are null once the worker has settled.
 `orch worker-read --dispatch <id> [--lines 80] [--raw]` (exit 3 `pane closed` once the pane is gone), `orch gate-list`.
 
 Agent commands can be overridden with `ORCH_AGENT_<NAME>` (for example `ORCH_AGENT_PI`), using

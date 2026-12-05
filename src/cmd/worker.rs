@@ -240,7 +240,11 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
     match spawn(ctx, driver.as_ref(), &a, &task, &d, reuse) {
         Ok(d) => {
             let v = view(d);
-            emit(ctx.json, &v, &line(&v))
+            emit(
+                ctx.json,
+                &v,
+                &format!("{}\ntitle: {}", line(&v), task.title),
+            )
         }
         Err(e) => {
             ctx.store.fail_spawn(&d.id)?;
