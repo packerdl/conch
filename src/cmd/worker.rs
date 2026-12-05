@@ -120,9 +120,15 @@ fn new_worktree(dispatch_id: &str, base: Option<&str>) -> anyhow::Result<PathBuf
 }
 
 fn prompt(task: &Task, dispatch_id: &str) -> String {
+    // A title that is the whole spec would only repeat it.
+    let title = if task.title == task.spec.trim() {
+        String::new()
+    } else {
+        format!("\nTitle: {}", task.title)
+    };
     format!(
         "You are a worker agent started by an orchestrator.\n\n\
-         Task id: {task_id}\nDispatch id: {dispatch_id}\nTitle: {title}\n\n\
+         Task id: {task_id}\nDispatch id: {dispatch_id}{title}\n\n\
          How to work:\n\
          - Ask the coordinator when you are blocked or need a decision: \"${{ORCH_BIN:-orch}}\" ask --question \"...\" [--options a,b]\n\
          - Then end your turn. The answer is typed into your session. If told you have messages, run \"${{ORCH_BIN:-orch}}\" check.\n\
@@ -133,7 +139,6 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
          - Never claim success without evidence, such as passing test output.\n\n\
          # Task spec\n\n{spec}\n",
         task_id = task.id,
-        title = task.title,
         spec = task.spec,
     )
 }
@@ -200,8 +205,11 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
         }
         None => {
             let spec = read_text(a.spec.clone(), a.spec_file.as_deref())?;
-            let title = spec.lines().next().unwrap_or("task").trim();
-            ctx.store.create_task(&run, title, &spec, &[], None)?
+            let title = a.title.clone().unwrap_or_else(|| {
+                let first = spec.lines().map(str::trim).find(|l| !l.is_empty());
+                truncate_words(first.unwrap_or("task"), 80)
+            });
+            ctx.store.create_task(&run, &title, &spec, &[], None)?
         }
     };
     // Resolved before claiming the task so a bad `dispatch:<id>` leaves no failed dispatch behind.

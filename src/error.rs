@@ -34,8 +34,9 @@ pub enum CliError {
     Usage(String),
     #[error("conflict: {0}")]
     Conflict(String),
-    #[error("timed out")]
-    Timeout,
+    /// Holds what is still outstanding, empty or starting with `; `.
+    #[error("timed out{0}")]
+    Timeout(String),
     #[error("{0} pane closed")]
     PaneClosed(String),
 }
@@ -62,7 +63,7 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
         return match c {
             CliError::Usage(_) => 2,
             CliError::Conflict(_) => 5,
-            CliError::Timeout => 4,
+            CliError::Timeout(_) => 4,
             CliError::PaneClosed(_) => 3,
         };
     }

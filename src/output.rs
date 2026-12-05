@@ -10,6 +10,15 @@ pub fn emit<T: Serialize>(json: bool, value: &T, human: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// "40s", "3m12s", "1h05m" for a duration in milliseconds.
+pub fn fmt_elapsed(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s @ 0..=59 => format!("{s}s"),
+        s @ 60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// "5s ago", "3m ago", "2h ago" for an age in milliseconds.
 pub fn fmt_ago(ms: i64) -> String {
     match ms.max(0) / 1000 {

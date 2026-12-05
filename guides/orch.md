@@ -9,7 +9,8 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (not ready, alread
 
 ## If you are a worker
 
-Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISPATCH` are already set.
+Your prompt names your Task and Dispatch. `ORCH_BIN`, `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISPATCH` are
+already set.
 
 - Do the task in your current directory. Stay inside its scope.
 - If you are blocked on a decision only the coordinator can make, run
@@ -34,18 +35,22 @@ Your prompt names your Task and Dispatch. `ORCH_RUN`, `ORCH_TASK` and `ORCH_DISP
    `orch task-create --title "<t>" --spec-file <path> [--deps <id>,<id>]`
 3. Start ready tasks: `orch task-list --ready`, then
    `orch worker-start --task <id> --agent claude|opencode|pi|codex [--worktree new|current|dispatch:<id>] [--keep-open]`.
-   The default `--worktree new` gives each worker its own git worktree on an `orch/<dispatch>` branch
-   (outside a git repo it falls back to your cwd). A fresh worktree has no installed dependencies, so put
+   The default `--worktree new` gives each worker its own git worktree at `<repo>-worktrees/<dispatch>`
+   on an `orch/<dispatch>` branch (outside a git repo it falls back to your cwd). A fresh worktree has no installed dependencies, so put
    setup steps such as `npm install` in the spec. `current` is your cwd: use it only for read-only or
    non-code work.
    `dispatch:<id>` starts the worker in another worker's worktree, the standard way to chain a reviewer
    onto an implementer. Keep it to about 4 workers at once.
-   For a one-off, `orch worker-start --spec "<spec>" --agent <a>` creates the task too.
+   For a one-off, `orch worker-start --spec "<spec>" --agent <a>` creates the task too. Its title is the
+   spec's first line, cut at a word boundary to at most 80 characters with "…", or pass `--title "<t>"`.
 4. Wait without polling: `orch check --wait [--timeout <seconds>]`. It returns when a message arrives
-   or a worker's status changes. Never write sleep loops or watch scripts.
+   or a worker's status changes. Never write sleep loops or watch scripts. Workers often take several
+   minutes, so a timeout (exit 4, it lists the workers still running) is normal: just wait again.
 5. Handle what arrives:
    - `question`: answer with `orch reply --id <message id> --body "<answer>"`.
-   - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. A finished
+   - `worker_done`: read the summary, check the evidence, then start the tasks it unblocked. A worker's
+     `--report` file is not committed unless the spec says so, so before merging its branch run
+     `git status` in its worktree. A finished
      worker's pane stays open for 2 minutes (`ORCH_CLOSE_DELAY` seconds), so you or the user can look or take
      over. The message's last line says how long is left. If you want to inspect a pane, run
      `orch worker-keep-open --dispatch <id>` right away, before any long `check --wait`. Focusing the pane

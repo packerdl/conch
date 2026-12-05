@@ -238,6 +238,9 @@ pub struct WorkerStart {
     /// Create a task from a spec file and start it
     #[arg(long)]
     pub spec_file: Option<PathBuf>,
+    /// Title for the task created from --spec or --spec-file (default: the spec's first line, cut at 80 characters)
+    #[arg(long, conflicts_with = "task")]
+    pub title: Option<String>,
     /// Agent to run: claude, opencode, pi or codex
     #[arg(long)]
     pub agent: String,

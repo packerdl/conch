@@ -15,7 +15,7 @@ fn line(r: &Run) -> String {
 
 pub fn create(ctx: &mut Ctx, objective: &str) -> anyhow::Result<()> {
     let r = ctx.store.create_run(objective)?;
-    emit(ctx.json, &r, &r.id)
+    emit(ctx.json, &r, &format!("{}\nexport ORCH_RUN={}", r.id, r.id))
 }
 
 pub fn list(ctx: &Ctx) -> anyhow::Result<()> {

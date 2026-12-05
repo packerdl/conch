@@ -64,6 +64,8 @@ Task status: `pending`, `dispatched`, `completed`, `failed`, `cancelled`. A task
 
 Dispatch status: `running`, `succeeded`, `failed`, `stopped`. Dispatches keep `last_status` (the last
 driver status seen, stored as encoded JSON and emitted as a JSON value) to dedupe events, and `retry_of`.
+Settling a dispatch (`done`, an `Exited` escalation, `worker-stop`, `run-close --force`) clears `last_status`
+to null, so a settled dispatch never shows a stale `Working`.
 They also record `worktree` (the directory the worker ran in, always set), `keep_open`, `summary` and
 `report_path` (from `orch done`), `started_at`/`settled_at`, `close_at` (when the pane is due to close) and
 `closed_at` (when orch closed it). A pane is open while the dispatch has a handle and no `closed_at`.
@@ -78,13 +80,13 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, a
 
 | Verb | Does |
 |---|---|
-| `run-create --objective` | Creates an active run, prints its id |
+| `run-create --objective` | Creates an active run, prints its id, then a second line `export ORCH_RUN=<id>` (JSON is just the run) |
 | `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates, unread coordinator messages and messages not yet delivered to running workers |
 | `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. It lists the workers it stopped, the tasks it cancelled (`cancelled task <id> (was dispatched): <title>`) and every settled worker's pane it closed (`closed pane <dispatch> (succeeded)`), or prints `nothing to stop or cancel`. JSON adds `closed_panes`. Worktrees and `orch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
 | `task-create --title --spec/--spec-file [--deps a,b] [--parent]` | |
 | `task-list [--ready] [--status]` | A pending task held by a gate shows as `pending (gated)`, JSON has `gated: true` |
 | `task-update --task [--status] [--note]` | |
-| `worker-start (--task \| --spec \| --spec-file) --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, refuses if not ready, resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched` |
+| `worker-start (--task \| --spec \| --spec-file) [--title] --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, titled `--title` or else the spec's first non-empty line cut at a word boundary to at most 80 characters with an ellipsis (`--title` with `--task` is a usage error), refuses if not ready, resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched` |
 | `worker-list`, `worker-show --dispatch [--prompt]` | Include live `driver_status` for running workers. Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path, with the full task title (only `task-list` cuts titles, at a word boundary with an ellipsis). `--prompt` prints the exact prompt text orch sent, read from the stored prompt file (JSON mode adds it as `prompt`), exit 3 if the file is gone |
 | `worker-read --dispatch [--lines] [--raw]` | Human output trims trailing whitespace, drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything. Exit 3 with `<dispatch> pane closed` when the pane is closed or the driver no longer knows the block, the same plain message delivery warnings use |
 | `worker-stop --dispatch` | Closes the pane through the driver now. A running dispatch becomes `stopped` (task back to `pending`) and prints `<id> stopped, pane closed`. A settled dispatch keeps its status and prints `<id> pane closed (status unchanged: succeeded)`. Exit 5 if the pane is already closed |
@@ -95,7 +97,7 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, a
 | `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done` (its last line says `pane closes in Ns; keep it with: orch worker-keep-open --dispatch <id>`, `pane kept open` or `pane closes now`, and the `Exited` escalation ends the same way), settles the dispatch and task, storing `--summary` and `--report` on the dispatch, the report path resolved against the worker's cwd and made absolute in both the dispatch record and the `worker_done` body |
 | `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
 | `reply --id <msg> --body` | Sends `reply` to the asker and delivers it to its worker like `send` |
-| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes |
+| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes. On timeout (exit 4) a coordinator's message lists the running workers, `orch: timed out; still running: dsp_x (opencode, 3m12s), dsp_y (claude, 40s)`, a worker's is just `orch: timed out` |
 | `skill get`, `skill install [--dry-run] [--force]`, `skill uninstall`, `skill status` | Skill distribution, see Skill distribution |
 | `gate-create --task --question --options a,b`, `gate-resolve --gate --choice`, `gate-list` | |
 
@@ -106,7 +108,7 @@ Built-in agent table maps a name to an argv template with a `{prompt_file}` plac
 Templates take two placeholders: `{prompt}`, the full prompt text as one argv element, and `{prompt_file}`, the
 path of the file the prompt is also written to for the record. Built-ins use `{prompt}` (`claude {prompt}`,
 `opencode --prompt {prompt}`, `pi {prompt}`, `codex {prompt}`), so the prompt is the agent's first message.
-The prompt contains a preamble (task id, dispatch id, how to use `orch ask`, `orch check` before `orch done`,
+The prompt contains a preamble (task id, dispatch id, the task title unless it is the whole spec, how to use `orch ask`, `orch check` before `orch done`,
 what `--report` is, the rule that a failing check is still reported, never claim success without evidence)
 and the task spec.
 

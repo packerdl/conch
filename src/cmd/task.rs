@@ -29,7 +29,7 @@ pub fn list(ctx: &Ctx, ready: bool, status: Option<&str>) -> anyhow::Result<()> 
                 } else {
                     t.status.clone()
                 },
-                truncate_words(&t.title, 60),
+                truncate_words(&t.title, 80),
                 t.deps.join(","),
             ]
         })

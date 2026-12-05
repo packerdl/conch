@@ -1131,26 +1131,153 @@ fn worker_show_prompt_prints_the_exact_prompt() {
 }
 
 #[test]
-fn titles_are_whole_in_worker_show_and_cut_at_words_in_tables() {
+fn derived_titles_are_cut_at_80_chars_and_the_prompt_shows_each_part_once() {
     let mut env = Env::new();
     env.run();
-    let title =
+    let long =
         "Create mathutil.py with an add function and a unittest file test_mathutil.py covering it";
     let a = env.json(&[
         "worker-start",
         "--spec",
-        &format!("{title}\nmore"),
+        &format!("{long}\nmore"),
         "--agent",
         "claude",
     ]);
-    assert_eq!(s(&env.json(&["task-list"])[0], "title"), title);
+    let title = s(&env.json(&["task-list"])[0], "title");
+    assert!(
+        title.ends_with('\u{2026}') && title.chars().count() <= 80,
+        "{title}"
+    );
+    assert!(
+        title.starts_with("Create mathutil.py with an add function"),
+        "{title}"
+    );
     let human = env.text(&["worker-show", "--dispatch", &s(&a, "id")]);
     assert!(
         human.contains(&format!("{} {title}\n", s(&a, "task_id"))),
         "{human}"
     );
-    let cut = env.text(&["task-list"]);
-    let cut = cut.lines().nth(1).unwrap();
-    assert!(cut.contains("unittest file\u{2026}"), "{cut}");
-    assert!(!cut.contains("test_mathutil"), "{cut}");
+    let prompt = env.mock().spawned[0].spec.argv[1].clone();
+    assert_eq!(prompt.matches(&title).count(), 1, "{prompt}");
+    assert_eq!(prompt.matches("more").count(), 1, "{prompt}");
+
+    // A spec that is its own title is not repeated.
+    env.json(&["worker-start", "--spec", "do it", "--agent", "claude"]);
+    let prompt = env.mock().spawned[1].spec.argv[1].clone();
+    assert_eq!(prompt.matches("do it").count(), 1, "{prompt}");
+    assert!(!prompt.contains("Title:"), "{prompt}");
+
+    // --title wins, and needs a spec to apply to.
+    env.json(&[
+        "worker-start",
+        "--title",
+        "Short",
+        "--spec",
+        "do it",
+        "--agent",
+        "claude",
+    ]);
+    assert_eq!(s(&env.json(&["task-list"])[2], "title"), "Short");
+    let prompt = env.mock().spawned[2].spec.argv[1].clone();
+    assert!(
+        prompt.contains("Title: Short") && prompt.contains("do it"),
+        "{prompt}"
+    );
+    let task = s(
+        &env.json(&["task-create", "--title", "t", "--spec", "x"]),
+        "id",
+    );
+    env.cmd(&[
+        "worker-start",
+        "--task",
+        &task,
+        "--title",
+        "no",
+        "--agent",
+        "claude",
+    ])
+    .assert()
+    .code(2);
+}
+
+#[test]
+fn settled_dispatches_do_not_keep_a_stale_last_status() {
+    let mut env = Env::new();
+    env.run();
+    let ds: Vec<Value> = (0..4).map(|_| env.start(&[])).collect();
+    // Record `Working` for each, as a coordinator watching them would.
+    for d in &ds {
+        env.set_status(d, WorkerStatus::Working);
+    }
+    env.set_status(&ds[0], WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.show(&ds[0])["last_status"], "Idle");
+
+    env.done(&ds[0], &[]);
+    env.set_status(&ds[1], WorkerStatus::Exited { code: Some(1) });
+    env.cmd(&["check", "--wait", "--timeout", "5"])
+        .assert()
+        .success();
+    env.json(&["worker-stop", "--dispatch", &s(&ds[2], "id")]);
+    env.json(&["run-close", "--force"]);
+    for d in &ds {
+        let v = env.show(d);
+        assert_ne!(s(&v, "status"), "running");
+        assert!(v["last_status"].is_null(), "{v}");
+    }
+    assert!(
+        env.json(&["worker-list"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["last_status"].is_null())
+    );
+}
+
+#[test]
+fn check_wait_timeout_lists_what_is_still_running() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    let err = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    let want = |d: &Value| format!("{} (claude, ", s(d, "id"));
+    assert!(err.starts_with("orch: timed out; still running: "), "{err}");
+    assert!(err.contains(&want(&a)) && err.contains(&want(&b)), "{err}");
+
+    // A worker only learns that it timed out.
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "1"])
+        .env("ORCH_DISPATCH", s(&a, "id"))
+        .assert()
+        .code(4);
+    assert_eq!(out.get_output().stderr, b"orch: timed out\n");
+
+    // Nothing running, nothing listed.
+    env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
+    env.json(&["worker-stop", "--dispatch", &s(&b, "id")]);
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(out.get_output().stderr, b"orch: timed out\n");
+}
+
+#[test]
+fn run_create_prints_an_export_hint_but_json_is_unchanged() {
+    let env = Env::new();
+    let human = env.text(&["run-create", "--objective", "o"]);
+    let mut lines = human.lines();
+    let id = lines.next().unwrap();
+    assert!(id.starts_with("run_"), "{human}");
+    assert_eq!(lines.next(), Some(format!("export ORCH_RUN={id}").as_str()));
+    assert_eq!(lines.next(), None);
+    let v = env.json(&["run-create", "--objective", "o"]);
+    assert!(v["id"].as_str().unwrap().starts_with("run_") && v.get("export").is_none());
 }

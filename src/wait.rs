@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crate::driver::{self, WorkerStatus};
 use crate::error::CliError;
 use crate::model::{Handle, Message};
-use crate::store::Store;
+use crate::output::fmt_elapsed;
+use crate::store::{Store, now_ms};
 use crate::{delivery, reap};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -39,6 +40,22 @@ impl Wait<'_> {
             eprintln!("orch: could not deliver messages to {id}: {e:#}");
         }
         Ok(())
+    }
+
+    /// `; still running: dsp_x (opencode, 3m12s), ...` for a coordinator, else empty.
+    fn outstanding(&self, store: &Store) -> String {
+        let running = match store.list_dispatches(self.run_id, true) {
+            Ok(r) if self.coordinator && !r.is_empty() => r,
+            _ => return String::new(),
+        };
+        let items: Vec<String> = running
+            .iter()
+            .map(|d| {
+                let ms = now_ms() - d.started_at.unwrap_or(d.created_at);
+                format!("{} ({}, {})", d.id, d.agent, fmt_elapsed(ms))
+            })
+            .collect();
+        format!("; still running: {}", items.join(", "))
     }
 
     pub fn run(&self, store: &mut Store) -> anyhow::Result<Vec<Message>> {
@@ -85,7 +102,7 @@ impl Wait<'_> {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(CliError::Timeout.into());
+                return Err(CliError::Timeout(self.outstanding(store)).into());
             }
             let step = left.min(POLL);
             let mut gone = false;

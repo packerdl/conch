@@ -184,7 +184,7 @@ impl Store {
             }
             let now = now_ms();
             tx.execute(
-                "UPDATE dispatches SET status = ?2, settled_at = ?3, summary = ?4, report_path = ?5,
+                "UPDATE dispatches SET status = ?2, settled_at = ?3, summary = ?4, report_path = ?5, last_status = NULL,
                  close_at = CASE WHEN keep_open = 0 THEN ?3 + ?6 END WHERE id = ?1",
                 params![id, outcome, now, summary, report_path, close_delay_ms],
             )?;
@@ -218,7 +218,7 @@ impl Store {
         self.write(|tx| {
             let now = now_ms();
             let n = tx.execute(
-                "UPDATE dispatches SET status = 'stopped', settled_at = ?2, closed_at = COALESCE(closed_at, ?2) WHERE id = ?1 AND status = 'running'",
+                "UPDATE dispatches SET status = 'stopped', settled_at = ?2, last_status = NULL, closed_at = COALESCE(closed_at, ?2) WHERE id = ?1 AND status = 'running'",
                 params![id, now],
             )?;
             if n == 0 {
@@ -278,6 +278,7 @@ impl Store {
         self.get_dispatch(id)
     }
 
+    /// Settling clears `last_status`, so a settled dispatch never shows a stale `Working`.
     /// Records a driver status for a running dispatch. A status equal to `last_status` is a no-op.
     /// Returns the message posted to the coordinator, if the status needs its attention. `Exited`
     /// settles the dispatch, so it schedules the pane close like `settle_dispatch` does.
@@ -316,7 +317,7 @@ impl Store {
                     // Settle here so later events for this dispatch are ignored.
                     let now = now_ms();
                     tx.execute(
-                        "UPDATE dispatches SET status = 'failed', settled_at = ?2,
+                        "UPDATE dispatches SET status = 'failed', settled_at = ?2, last_status = NULL,
                          close_at = CASE WHEN keep_open = 0 THEN ?2 + ?3 END WHERE id = ?1",
                         params![id, now, close_delay_ms],
                     )?;
