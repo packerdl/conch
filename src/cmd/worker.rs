@@ -8,7 +8,7 @@ use super::{Ctx, driver_by_name, read_text};
 use crate::cli::{WorkerStart, Worktree};
 use crate::driver::{Driver, Handle, SpawnSpec, WorkerStatus};
 use crate::error::{CliError, StoreError, pane_gone};
-use crate::model::{Dispatch, Task};
+use crate::model::{Dispatch, Gate, Task};
 use crate::output::{emit, table, truncate_words};
 use crate::store::now_ms;
 use crate::{agents, reap};
@@ -116,18 +116,75 @@ fn new_worktree(dispatch_id: &str, base: Option<&str>) -> anyhow::Result<PathBuf
     let mut args = vec!["worktree", "add", "-b", &branch, &path_s];
     args.extend(base);
     git(&cwd, &args)?;
+    if let Err(e) = exclude_reports(&path) {
+        eprintln!("conch: could not add .conch/ to the repo's exclude file: {e:#}");
+    }
     Ok(path)
 }
 
-fn prompt(task: &Task, dispatch_id: &str) -> String {
+/// Keeps worker reports out of `git status`. Worktrees share the common dir's `info/exclude`.
+fn exclude_reports(worktree: &Path) -> anyhow::Result<()> {
+    let file = worktree.join(git(worktree, &["rev-parse", "--git-path", "info/exclude"])?);
+    let cur = std::fs::read_to_string(&file).unwrap_or_default();
+    if cur.lines().any(|l| l.trim() == ".conch/") {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let sep = if cur.is_empty() || cur.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    std::fs::write(&file, format!("{cur}{sep}.conch/\n"))?;
+    Ok(())
+}
+
+/// Hints on stderr at the dep branches that the new worktree's base does not contain yet.
+fn warn_unmerged_deps(ctx: &Ctx, task: &Task, base: Option<&str>) {
+    let Ok(ids) = ctx.store.succeeded_dispatches(&task.deps) else {
+        return;
+    };
+    let base = base.unwrap_or("HEAD");
+    let unmerged: Vec<String> = ids
+        .into_iter()
+        .map(|id| format!("conch/{id}"))
+        .filter(|b| git(Path::new("."), &["rev-parse", "--verify", "--quiet", b]).is_ok())
+        .filter(|b| git(Path::new("."), &["merge-base", "--is-ancestor", b, base]).is_err())
+        .collect();
+    if !unmerged.is_empty() {
+        eprintln!(
+            "conch: this worker starts from {base}, which does not contain the work of its deps. Unmerged dep branches: {}. Merge them first if the worker needs that code.",
+            unmerged.join(", ")
+        );
+    }
+}
+
+fn prompt(task: &Task, dispatch_id: &str, gates: &[Gate]) -> String {
     // A title that is the whole spec would only repeat it.
     let title = if task.title == task.spec.trim() {
         String::new()
     } else {
         format!("\nTitle: {}", task.title)
     };
+    let decisions = if gates.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = gates
+            .iter()
+            .map(|g| {
+                format!(
+                    "- {} -> {}",
+                    g.question,
+                    g.choice.as_deref().unwrap_or_default()
+                )
+            })
+            .collect();
+        format!("Decisions:\n{}\n\n", items.join("\n"))
+    };
     format!(
-        "You are a worker agent started by an orchestrator.\n\n\
+        "You are a worker agent started by a coordinator.\n\n\
          Task id: {task_id}\nDispatch id: {dispatch_id}{title}\n\n\
          How to work:\n\
          - Ask the coordinator when you are blocked or need a decision: \"${{CONCH_BIN:-conch}}\" ask --question \"...\" [--options a,b]\n\
@@ -138,7 +195,7 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
          - After done, stop: make no further changes or commits.\n\
          - If a check, test or build fails, still report it with --outcome failed and say what failed.\n\
          - Never claim success without evidence, such as passing test output.\n\n\
-         # Task spec\n\n{spec}\n",
+         {decisions}# Task spec\n\n{spec}\n",
         task_id = task.id,
         spec = task.spec,
     )
@@ -154,7 +211,11 @@ fn spawn(
 ) -> anyhow::Result<Dispatch> {
     let cwd = match reuse {
         Some(path) => path,
-        None => new_worktree(&d.id, a.base_branch.as_deref())?,
+        None => {
+            let path = new_worktree(&d.id, a.base_branch.as_deref())?;
+            warn_unmerged_deps(ctx, task, a.base_branch.as_deref());
+            path
+        }
     };
     let dir = ctx
         .db_path
@@ -163,7 +224,13 @@ fn spawn(
         .join("prompts");
     std::fs::create_dir_all(&dir)?;
     let prompt_file = dir.join(format!("{}.md", d.id));
-    let prompt = prompt(task, &d.id);
+    let gates: Vec<Gate> = ctx
+        .store
+        .list_gates(&task.run_id, Some("resolved"))?
+        .into_iter()
+        .filter(|g| g.task_id == task.id)
+        .collect();
+    let prompt = prompt(task, &d.id, &gates);
     std::fs::write(&prompt_file, &prompt)?;
     let spec = SpawnSpec {
         argv: agents::argv_for(&a.agent, &prompt_file, &prompt)?,
@@ -200,12 +267,26 @@ fn spawn(
 pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
     let run = ctx.run_id()?;
     ctx.store.require_active(&run)?;
+    // Everything that can fail on bad input is checked before a task, dispatch, worktree or branch exists.
+    agents::argv_for(&a.agent, Path::new(""), "")?;
+    let driver = driver_by_name(&Ctx::current_driver_name())?;
     // Resolved before creating or claiming a task so a bad or busy worktree leaves nothing behind.
     let reuse = match &a.worktree {
         Worktree::Current => Some(std::env::current_dir()?),
         Worktree::New => {
             let cwd = std::env::current_dir()?;
             if git(&cwd, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+                let base = a.base_branch.as_deref().unwrap_or("HEAD");
+                git(
+                    &cwd,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{base}^{{commit}}"),
+                    ],
+                )
+                .map_err(|_| CliError::Usage(format!("cannot start from {base}: not a commit")))?;
                 None
             } else {
                 eprintln!("conch: not a git repo, starting the worker in the current directory");
@@ -247,7 +328,6 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
             ctx.store.create_task(&run, &title, &spec, &[], None)?
         }
     };
-    let driver = driver_by_name(&Ctx::current_driver_name())?;
     let d = ctx
         .store
         .begin_dispatch(&run, &task.id, &a.agent, driver.name(), a.keep_open)?;

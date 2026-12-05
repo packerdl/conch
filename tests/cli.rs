@@ -1386,17 +1386,22 @@ fn settled_dispatches_cannot_post() {
         let e = err(env.as_worker(&a, &v), 5);
         assert!(e.contains(&want), "{v:?}: {e}");
     }
-    // Only the done message exists, and the coordinator can still talk.
+    // Only the done message exists, and nobody can talk to the settled worker.
     assert_eq!(types(&env.json(&["check"])), ["worker_done"]);
-    env.json(&[
-        "send",
-        "--to",
-        &format!("dispatch:{}", s(&a, "id")),
-        "--type",
-        "note",
-        "--body",
-        "b",
-    ]);
+    let e = err(
+        env.cmd(&[
+            "send",
+            "--to",
+            &format!("dispatch:{}", s(&a, "id")),
+            "--type",
+            "note",
+            "--body",
+            "b",
+        ])
+        .assert(),
+        5,
+    );
+    assert!(e.contains(&want), "{e}");
 }
 
 #[test]
@@ -1588,4 +1593,270 @@ fn small_output_and_help_gaps() {
     };
     assert!(help("worker-start").contains("CONCH_AGENT_<NAME>"));
     assert!(help("gate-create").contains("optional"));
+}
+
+#[test]
+fn blocked_worker_surfaces_once_per_transition() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let blocked = WorkerStatus::Blocked {
+        kind: "permission".into(),
+        msg: "Allow edit?".into(),
+    };
+    env.set_status(&a, blocked.clone());
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["escalation"]);
+    let m = &out[0];
+    assert!(s(m, "subject").contains("permission"), "{m}");
+    assert!(s(m, "body").contains("Allow edit?"), "{m}");
+    assert!(
+        s(m, "body").contains(&format!("conch worker-read --dispatch {}", s(&a, "id"))),
+        "{m}"
+    );
+    // The same status on the next wait is not a new transition.
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    // Unblocked and blocked again is one.
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    env.set_status(&a, blocked);
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["escalation"]);
+}
+
+#[test]
+fn turn_end_after_ask_is_not_reported_until_answered() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let q = env.worker_json(
+        &s(&a, "id"),
+        &s(&a, "task_id"),
+        &["ask", "--question", "which?"],
+    );
+    env.set_status(&a, WorkerStatus::Done);
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["question"]);
+    // Asking and ending the turn is what the worker was told to do.
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    env.set_status(&a, WorkerStatus::Done);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    // Once answered, a turn end without `done` is reported again.
+    env.json(&["reply", "--id", &q["id"].to_string(), "--body", "a"]);
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    env.set_status(&a, WorkerStatus::Done);
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["status"]);
+}
+
+#[test]
+fn messages_to_settled_dispatches_conflict_and_old_ones_are_counted() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let id = s(&a, "id");
+    let to = format!("dispatch:{id}");
+    let q = env.worker_json(&id, &s(&a, "task_id"), &["ask", "--question", "which?"]);
+    let qid = q["id"].to_string();
+    // Queued while the worker is busy, then the worker finishes without reading it.
+    env.json(&["send", "--to", &to, "--type", "note", "--body", "late"]);
+    env.done(&a, &[]);
+    assert_eq!(env.json(&["run-show"])["undelivered_to_workers"], 1);
+    let e = err(
+        env.cmd(&["send", "--to", &to, "--type", "note", "--body", "x"])
+            .assert(),
+        5,
+    );
+    assert!(e.contains(&format!("dispatch {id} already settled")), "{e}");
+    let e = err(env.cmd(&["reply", "--id", &qid, "--body", "a"]).assert(), 5);
+    assert!(e.contains(&format!("dispatch {id} already settled")), "{e}");
+    assert_eq!(
+        env.json(&["inbox", "--to", &to]).as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn resolved_gates_are_in_the_worker_prompt() {
+    let mut env = Env::new();
+    env.run();
+    let t = s(
+        &env.json(&["task-create", "--title", "T", "--spec", "do t"]),
+        "id",
+    );
+    let g = s(
+        &env.json(&[
+            "gate-create",
+            "--task",
+            &t,
+            "--question",
+            "which db",
+            "--options",
+            "pg,sqlite",
+        ]),
+        "id",
+    );
+    env.json(&["gate-resolve", "--gate", &g, "--choice", "sqlite"]);
+    let bad = env
+        .cmd(&["gate-resolve", "--gate", &g, "--choice", "x"])
+        .assert();
+    err(bad, 2);
+    env.json(&["worker-start", "--task", &t, "--agent", "claude"]);
+    let prompt = env.mock().spawned[0].spec.argv[1].clone();
+    assert!(
+        prompt.contains("Decisions:\n- which db -> sqlite\n"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("started by a coordinator."), "{prompt}");
+    // Tasks without gates get no section.
+    env.start(&[]);
+    assert!(!env.mock().spawned[1].spec.argv[1].contains("Decisions:"));
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+impl Env {
+    /// A git repo with one commit inside the env dir.
+    fn repo(&self) -> PathBuf {
+        let repo = self.dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        repo
+    }
+}
+
+#[test]
+fn bad_input_to_worker_start_leaves_no_state() {
+    let mut env = Env::new();
+    env.run();
+    let repo = env.repo();
+    let nothing = |env: &Env| {
+        assert_eq!(env.json(&["task-list"]).as_array().unwrap().len(), 0);
+        assert_eq!(env.json(&["worker-list"]).as_array().unwrap().len(), 0);
+        assert!(!env.dir.path().join("repo-worktrees").exists());
+        assert!(!git_in(&repo, &["branch", "--list", "conch/*"]).contains("conch/"));
+    };
+    let e = err(
+        env.cmd(&["worker-start", "--spec", "x", "--agent", "nosuchagent"])
+            .current_dir(&repo)
+            .assert(),
+        2,
+    );
+    assert!(e.contains("unknown agent"), "{e}");
+    nothing(&env);
+    err(
+        env.cmd(&[
+            "worker-start",
+            "--spec",
+            "x",
+            "--agent",
+            "claude",
+            "--base-branch",
+            "nosuch",
+        ])
+        .current_dir(&repo)
+        .assert(),
+        2,
+    );
+    nothing(&env);
+    err(
+        env.cmd(&["worker-start", "--spec", "x", "--agent", "claude"])
+            .current_dir(&repo)
+            .env("CONCH_DRIVER", "nosuchdriver")
+            .assert(),
+        2,
+    );
+    nothing(&env);
+}
+
+#[test]
+fn new_worktrees_exclude_reports_and_hint_at_unmerged_dep_branches() {
+    let mut env = Env::new();
+    env.run();
+    let repo = env.repo();
+    let at = |env: &Env, args: &[&str]| {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = env.cmd(&full).current_dir(&repo).assert().success();
+        let o = out.get_output().clone();
+        (
+            serde_json::from_slice::<Value>(&o.stdout).unwrap(),
+            String::from_utf8(o.stderr).unwrap(),
+        )
+    };
+    let a = s(
+        &at(&env, &["task-create", "--title", "A", "--spec", "a"]).0,
+        "id",
+    );
+    let b = s(
+        &at(
+            &env,
+            &["task-create", "--title", "B", "--spec", "b", "--deps", &a],
+        )
+        .0,
+        "id",
+    );
+    let (da, _) = at(&env, &["worker-start", "--task", &a, "--agent", "claude"]);
+    let wt = PathBuf::from(s(&da, "worktree"));
+    // The report dir is ignored in the worktree and the exclude line is written once.
+    std::fs::create_dir_all(wt.join(".conch")).unwrap();
+    std::fs::write(wt.join(".conch/r.md"), "r").unwrap();
+    std::fs::write(wt.join("f.txt"), "f").unwrap();
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? f.txt");
+    git_in(&wt, &["add", "f.txt"]);
+    git_in(&wt, &["commit", "-q", "-m", "work"]);
+    env.done(&da, &[]);
+    let (_, hint) = at(
+        &env,
+        &["worker-start", "--spec", "other", "--agent", "claude"],
+    );
+    assert!(!hint.contains("Unmerged"), "{hint}");
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude.matches(".conch/").count(), 1, "{exclude}");
+
+    let branch = format!("conch/{}", s(&da, "id"));
+    let (db, hint) = at(&env, &["worker-start", "--task", &b, "--agent", "claude"]);
+    assert!(
+        hint.contains(&format!("Unmerged dep branches: {branch}")),
+        "{hint}"
+    );
+    // Once merged into HEAD there is nothing to say.
+    env.json(&["worker-stop", "--dispatch", &s(&db, "id")]);
+    git_in(&repo, &["merge", "-q", &branch]);
+    env.json(&["task-update", "--task", &b, "--status", "pending"]);
+    let (_, hint) = at(&env, &["worker-start", "--task", &b, "--agent", "claude"]);
+    assert!(!hint.contains("Unmerged"), "{hint}");
 }

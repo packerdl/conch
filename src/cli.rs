@@ -4,7 +4,7 @@ use std::str::FromStr;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(name = "conch", version, about = "Orchestrate coding agents")]
+#[command(name = "conch", version, about = "Coordinate coding agents")]
 pub struct Cli {
     /// Print JSON instead of human text
     #[arg(long, global = true, help_heading = "Global options")]

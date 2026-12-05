@@ -95,6 +95,10 @@ impl Store {
             if let Some(d) = from.strip_prefix("dispatch:") {
                 ensure_running(tx, d)?;
             }
+            // A message to a settled worker would never be read, so a reply to one fails the same way.
+            if let Some(d) = to.strip_prefix("dispatch:") {
+                ensure_running(tx, d)?;
+            }
             Ok(insert_message(
                 tx,
                 (run_id, from, to, kind),
@@ -165,11 +169,11 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Undelivered messages addressed to the run's running workers.
+    /// Undelivered messages addressed to any of the run's workers, settled ones too (those were lost).
     pub fn undelivered_to_workers(&self, run_id: &str) -> Result<usize, StoreError> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM messages m JOIN dispatches d ON m.to_addr = 'dispatch:' || d.id
-             WHERE m.run_id = ?1 AND d.status = 'running' AND m.delivered_at IS NULL AND m.read_at IS NULL",
+             WHERE m.run_id = ?1 AND m.delivered_at IS NULL AND m.read_at IS NULL",
             [run_id],
             |r| r.get(0),
         )?;

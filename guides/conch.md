@@ -5,8 +5,8 @@ in terminal panes. Every command takes `--json`. Run `conch <command> --help` fo
 
 If `CONCH_BIN` is set (workers always have it), run that binary wherever this guide says `conch`.
 
-Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (not ready, already settled, closed run, shared
-worktree, report path taken). A closed run is read-only: every verb that changes state exits 5 `run <id> is closed`.
+Exit codes: 0 ok, 2 usage or invalid input (an unknown agent, a `gate-resolve` choice outside the gate's options), 3 not found, 4 timeout, 5 conflict (not ready, already settled, closed run, shared
+worktree, report path taken, sending to a settled worker). A closed run is read-only: every verb that changes state exits 5 `run <id> is closed`.
 
 ## If you are a worker
 
@@ -53,6 +53,11 @@ already set.
    `gated: gate_x pending`. `--agent` takes any name defined by `CONCH_AGENT_<NAME>`, not only the four built in.
    For a one-off, `conch worker-start --spec "<spec>" --agent <a>` creates the task too. Its title is the
    spec's first line, cut at a word boundary to at most 80 characters with "…", or pass `--title "<t>"`.
+   A bad `--agent` or `--base-branch` exits 2 before anything is created. Decisions from the task's resolved gates are
+   listed in the worker's prompt. A new worktree starts from your current HEAD (or `--base-branch`), not from the
+   branches of the task's deps. If a dep finished on a `conch/<dispatch>` branch that is not merged into
+   that base, `worker-start` prints a hint on stderr naming it. Merge the dep branches first if the worker needs that
+   code. conch never merges for you. New worktrees ignore `.conch/` (conch adds it to the repo's exclude file).
 4. Wait without polling: `conch check --wait [--timeout <seconds>]`. It returns when a message arrives
    or a worker's status changes. Never write sleep loops or watch scripts. Workers often take several
    minutes, so a timeout (exit 4, it lists the workers still running or says none are) is normal: just wait again.
@@ -70,8 +75,12 @@ already set.
    - `status` (a worker ended a turn without reporting): `conch worker-read --dispatch <id>` to see why,
      then reply, or `conch send --to dispatch:<id> --type note --body "<nudge>"` (`--type` is `note` or `status`). A note is typed into an idle
      worker at once. A busy worker gets it at its next turn end, but only while you are in `check --wait`.
-     `conch inbox --to dispatch:<id>` shows when each message was delivered and read.
-   - `escalation` (a worker exited or errored): read its output, then fix the spec and retry with
+     `conch inbox --to dispatch:<id>` shows when each message was delivered and read. Once the worker is
+     settled, `send` and `reply` to it exit 5. No `status` arrives for a turn that ended after the worker
+     asked a question you have not answered yet.
+   - `escalation` (a worker is blocked, exited or errored). A blocked worker (a permission prompt or trust
+     dialog) is reported once each time it becomes blocked: run `conch worker-read --dispatch <id>` to see
+     what it needs, answer it in the pane, or `conch worker-stop`. For an exit or error, read its output, then fix the spec and retry with
      `conch task-update --task <id> --status pending` and `conch worker-start --task <id> ...`.
      `task-update --status` is for manual correction like this, back to pending to retry. Normal flow sets
      task status itself.
@@ -88,7 +97,7 @@ agent, before telling the user the work is done.
 
 ## Inspecting
 
-`conch run-show` (task, worker, gate, unread and undelivered counts), `conch task-list` (marks gated tasks), `conch worker-list`, `conch worker-show --dispatch <id> [--prompt]` (`--prompt` prints the exact prompt text conch sent),
+`conch run-show` (task, worker, gate, unread and undelivered counts, the latter including messages that reached a worker after it settled), `conch task-list` (marks gated tasks), `conch worker-list`, `conch worker-show --dispatch <id> [--prompt]` (`--prompt` prints the exact prompt text conch sent),
 In JSON, `driver_status` is the worker's live status read just now, and `last_status` is the last status
 `check --wait` recorded from driver events. Both are null once the worker has settled.
 `conch worker-read --dispatch <id> [--lines 80] [--raw]` (exit 3 `pane closed` once the pane is gone), `conch gate-list`.

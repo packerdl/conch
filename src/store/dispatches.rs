@@ -146,6 +146,20 @@ impl Store {
         self.get_dispatch(&id)
     }
 
+    /// Ids of the succeeded dispatches of the given tasks, the ones whose `conch/<id>` branches hold their work.
+    pub fn succeeded_dispatches(&self, task_ids: &[String]) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM dispatches WHERE task_id = ?1 AND status = 'succeeded' ORDER BY created_at, rowid",
+        )?;
+        let mut out = vec![];
+        for t in task_ids {
+            for id in stmt.query_map([t], |r| r.get::<_, String>(0))? {
+                out.push(id?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn finish_spawn(
         &mut self,
         id: &str,
@@ -372,11 +386,24 @@ impl Store {
             )?;
             let (kind, subject, body) = match status {
                 // Harnesses report `done` at the end of every turn, so it is not a failure.
-                WorkerStatus::Done => (
-                    "status",
-                    "worker turn ended".to_string(),
-                    format!("dispatch {id} finished a turn without running conch done"),
-                ),
+                WorkerStatus::Done => {
+                    // Ending the turn after `conch ask` is what the worker was told to do.
+                    let asking: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM messages q
+                         WHERE q.from_addr = ?1 AND q.type = 'question'
+                           AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id))",
+                        [format!("dispatch:{id}")],
+                        |r| r.get(0),
+                    )?;
+                    if asking {
+                        return Ok(None);
+                    }
+                    (
+                        "status",
+                        "worker turn ended".to_string(),
+                        format!("dispatch {id} finished a turn without running conch done"),
+                    )
+                }
                 WorkerStatus::Exited { .. } => {
                     // Settle here so later events for this dispatch are ignored.
                     let now = now_ms();
@@ -399,9 +426,13 @@ impl Store {
                         ),
                     )
                 }
-                WorkerStatus::Blocked { kind, msg } => {
-                    ("question", format!("blocked: {kind}"), msg.clone())
-                }
+                WorkerStatus::Blocked { kind, msg } => (
+                    "escalation",
+                    format!("worker blocked: {kind}"),
+                    format!(
+                        "dispatch {id} is blocked ({kind}): {msg}\nLook at its pane with: conch worker-read --dispatch {id}"
+                    ),
+                ),
                 WorkerStatus::Error { msg } => {
                     ("escalation", "worker error".to_string(), msg.clone())
                 }
