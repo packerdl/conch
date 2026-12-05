@@ -16,9 +16,12 @@ Claude Code, OpenCode, Pi and Codex.
 For people with access to the repo:
 
 ```sh
-cargo install --git ssh://git@github.com/packerdl/agent-orchestration --locked
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git ssh://git@github.com/packerdl/agent-orchestration --locked
 orch skill install
 ```
+
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` makes cargo clone with your `git` command, which uses your SSH agent.
+Cargo's built-in git client often cannot, for example with keys held in 1Password or the macOS keychain.
 
 `orch skill install` writes a short skill stub to `~/.agents/skills/orch` and links `~/.claude/skills/orch` to
 it. It refuses to overwrite anything you edited, and `--dry-run` shows the plan first.
