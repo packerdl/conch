@@ -1050,7 +1050,7 @@ fn worker_read_on_a_closed_pane_says_so() {
     env.cmd(&["worker-read", "--dispatch", &s(&c, "id")])
         .assert()
         .success();
-    // Stop and keep-open on an conch-closed pane stay plain conflicts.
+    // Stop and keep-open on a conch-closed pane stay plain conflicts.
     for verb in ["worker-stop", "worker-keep-open"] {
         let err = env
             .cmd(&[verb, "--dispatch", &s(&a, "id")])

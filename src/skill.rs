@@ -20,6 +20,7 @@ pub const STUB: &str = include_str!("../skills/conch/SKILL.md");
 const SHIPPED_DIGESTS: &[&str] = &[
     "23f60286478cfa4263cbb68290dae523910aa7e135b60b2e084ca154e8d594b1",
     "490cc744ecba28ea32fc848f0bdb625a48481c63c7e5bd5fe824cfe9fdd2571b",
+    "ce15692185d977e6d1a0ed33569b55344848d22fcd5eadf8c1d12e4deb8885d3",
 ];
 
 /// Relative to `~/.claude/skills`, so the link survives moving `$HOME`.
