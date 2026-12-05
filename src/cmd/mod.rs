@@ -77,6 +77,10 @@ fn read_text(inline: Option<String>, file: Option<&Path>) -> anyhow::Result<Stri
 }
 
 pub fn execute(cli: Cli) -> anyhow::Result<()> {
+    // Skill verbs touch no run state, so they must not create the database.
+    if let Command::Skill { action } = cli.command {
+        return crate::skill::execute(cli.json, action);
+    }
     let db_path = db_path(cli.db)?;
     let store = Store::open(&db_path)?;
     let mut ctx = Ctx {
@@ -128,5 +132,6 @@ pub fn execute(cli: Cli) -> anyhow::Result<()> {
         } => gate::create(&mut ctx, &task, &question, &options),
         Command::GateResolve { gate, choice } => gate::resolve(&mut ctx, &gate, &choice),
         Command::GateList => gate::list(&ctx),
+        Command::Skill { .. } => unreachable!("handled above"),
     }
 }

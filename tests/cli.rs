@@ -219,6 +219,9 @@ fn full_flow() {
             .iter()
             .any(|(k, v)| k == "ORCH_DB" && Path::new(v).is_absolute())
     );
+    assert!(spawn.env.iter().any(|(k, v)| k == "ORCH_BIN"
+        && Path::new(v).is_absolute()
+        && Path::new(v).file_name().is_some_and(|n| n == "orch")));
     assert!(env.ready().is_empty());
 
     // worker asks, coordinator checks
@@ -629,7 +632,7 @@ fn spawned_argv_carries_the_full_prompt() {
     assert_eq!(argv.len(), 2);
     assert!(argv[1].contains(spec), "{}", argv[1]);
     assert!(argv[1].contains(&format!("Dispatch id: {}", s(&a, "id"))));
-    assert!(argv[1].contains("orch done"));
+    assert!(argv[1].contains("\"${ORCH_BIN:-orch}\" done"));
     // The prompt file is still written for the record.
     let file = env
         .dir

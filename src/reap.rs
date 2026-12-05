@@ -48,11 +48,15 @@ pub fn driver_stop(d: &Dispatch) -> anyhow::Result<()> {
 
 /// Closes a dispatch's pane and records `closed_at`. No-op when it is already closed or never spawned.
 pub fn close_pane(store: &mut Store, d: &Dispatch) -> anyhow::Result<()> {
-    if is_closed(d) {
+    // Claim first so the detached reaper and a backstop reap never both stop the same pane.
+    if is_closed(d) || !store.claim_close(&d.id)? {
         return Ok(());
     }
-    driver_stop(d)?;
-    Ok(store.mark_closed(&d.id)?)
+    if let Err(e) = driver_stop(d) {
+        store.unclaim_close(&d.id)?;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Closes one overdue pane, unless a person is looking at it: then it is kept open for good.

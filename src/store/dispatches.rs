@@ -234,13 +234,20 @@ impl Store {
         self.get_dispatch(id)
     }
 
-    /// Records that the dispatch's pane was closed.
-    pub fn mark_closed(&mut self, id: &str) -> Result<(), StoreError> {
+    /// Claims the pane close for this process. False when another process already closed it.
+    pub fn claim_close(&mut self, id: &str) -> Result<bool, StoreError> {
         self.write(|tx| {
-            tx.execute(
-                "UPDATE dispatches SET closed_at = COALESCE(closed_at, ?2) WHERE id = ?1",
+            Ok(tx.execute(
+                "UPDATE dispatches SET closed_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
                 params![id, now_ms()],
-            )?;
+            )? == 1)
+        })
+    }
+
+    /// Gives back a claim whose driver stop failed, so a later attempt can retry.
+    pub fn unclaim_close(&mut self, id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("UPDATE dispatches SET closed_at = NULL WHERE id = ?1", [id])?;
             Ok(())
         })
     }

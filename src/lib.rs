@@ -7,5 +7,6 @@ pub mod error;
 pub mod model;
 pub mod output;
 pub mod reap;
+pub mod skill;
 pub mod store;
 pub mod wait;

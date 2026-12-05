@@ -124,10 +124,10 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
         "You are a worker agent started by an orchestrator.\n\n\
          Task id: {task_id}\nDispatch id: {dispatch_id}\nTitle: {title}\n\n\
          How to work:\n\
-         - Ask the coordinator when you are blocked or need a decision: orch ask --question \"...\" [--options a,b]\n\
-         - Then end your turn. The answer is typed into your session. If told you have messages, run orch check.\n\
-         - Before you finish, run orch check in case the coordinator sent you notes.\n\
-         - When you are finished, run: orch done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
+         - Ask the coordinator when you are blocked or need a decision: \"${{ORCH_BIN:-orch}}\" ask --question \"...\" [--options a,b]\n\
+         - Then end your turn. The answer is typed into your session. If told you have messages, run \"${{ORCH_BIN:-orch}}\" check.\n\
+         - Before you finish, run \"${{ORCH_BIN:-orch}}\" check in case the coordinator sent you notes.\n\
+         - When you are finished, run: \"${{ORCH_BIN:-orch}}\" done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
            --report is the path of a markdown write-up with details, not a code file.\n\
          - If a check, test or build fails, still report it with --outcome failed and say what failed.\n\
          - Never claim success without evidence, such as passing test output.\n\n\
@@ -167,6 +167,11 @@ fn spawn(
             ("ORCH_DISPATCH".into(), d.id.clone()),
             ("ORCH_TASK".into(), task.id.clone()),
             ("ORCH_DB".into(), ctx.db_path.to_string_lossy().into_owned()),
+            // Workers run the coordinator's own binary, not whatever `orch` PATH finds first.
+            (
+                "ORCH_BIN".into(),
+                std::env::current_exe()?.to_string_lossy().into_owned(),
+            ),
         ],
         label: a
             .name

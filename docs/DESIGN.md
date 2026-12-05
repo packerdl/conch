@@ -11,7 +11,10 @@ being tied to a terminal app: terminal control lives behind a swappable `Driver`
 - `driver`: the `Driver` trait plus implementations (`rex`, `mock`). Depends on `model` only.
 - `cmd`, `wait`, `reap`, `delivery`: the verbs and the helpers behind them (blocking wait, delayed pane close,
   typing messages into workers). The only code that sees both the store and a driver.
-- `skills/orch/SKILL.md`: teaches agents the verbs and conventions. Mentions no driver.
+- `guides/orch.md`: the full guide that teaches agents the verbs and conventions. Mentions no driver. Embedded
+  in the binary and printed by `orch skill get`.
+- `skills/orch/SKILL.md`: a short stub (name, description, "run `orch skill get`"), also embedded. `skill`
+  verbs touch no run state, so they run before the database is opened.
 
 ## Driver contract
 
@@ -40,7 +43,10 @@ Driver selection: `ORCH_DRIVER` env, default `rex`. `mock` exists for tests.
 ## Identity and addressing
 
 - A run's coordinator mailbox is `run:<run_id>`. A worker's mailbox is `dispatch:<dispatch_id>`.
-- Workers get `ORCH_RUN`, `ORCH_DISPATCH`, `ORCH_TASK` and `ORCH_DB` in their environment at spawn.
+- Workers get `ORCH_RUN`, `ORCH_DISPATCH`, `ORCH_TASK`, `ORCH_DB` and `ORCH_BIN` in their environment at spawn.
+  `ORCH_BIN` is the absolute path of the running binary (`current_exe`), so a worker runs the same build as its
+  coordinator even when another `orch` is first on `PATH`. The worker preamble shows its commands as
+  `"${ORCH_BIN:-orch}" <verb>` for that reason.
 - Run resolution for any verb: `--run` flag, else `ORCH_RUN`, else the single active run (error if zero or several).
 - Sender resolution: `ORCH_DISPATCH` set means `dispatch:<id>`, else `run:<id>`.
 
@@ -90,6 +96,7 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, a
 | `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
 | `reply --id <msg> --body` | Sends `reply` to the asker and delivers it to its worker like `send` |
 | `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes |
+| `skill get`, `skill install [--dry-run] [--force]`, `skill uninstall`, `skill status` | Skill distribution, see Skill distribution |
 | `gate-create --task --question --options a,b`, `gate-resolve --gate --choice`, `gate-list` | |
 
 ### Agents
@@ -145,6 +152,28 @@ Failed workers follow the same rule.
   focused in a background session also counts.
 - `worker-keep-open` sets `keep_open` and clears `close_at` explicitly.
 - Worktrees and `orch/<dispatch>` branches are never removed by orch.
+
+## Skill distribution
+
+Modeled on Orca: the skill file agents load is a stub, and the real guide ships inside the binary, so the
+guide always matches the installed commands and upgrading is `cargo install --force`.
+
+- `orch skill get [--json]` prints `guides/orch.md` (`include_str!`). The stub in `skills/orch/SKILL.md`
+  keeps the `name` and `description` frontmatter and tells the agent to run `"${ORCH_BIN:-orch}" skill get`.
+- `orch skill install` writes the stub to `$HOME/.agents/skills/orch/SKILL.md` (a real directory holding only
+  that file) and makes `$HOME/.claude/skills/orch` a relative symlink `../../.agents/skills/orch`.
+- Each target is classified before anything changes. Missing is created. A symlink (including the old style
+  pointing into a repo checkout) is replaced. A directory holding only a SKILL.md whose SHA-256 is in
+  `SHIPPED_DIGESTS` (`src/skill.rs`) is replaced, current or older. Anything else (edited SKILL.md, extra files,
+  a regular file) is refused with exit 5 and nothing is changed, unless `--force`, which first renames it to
+  `<name>.bak-<unix>`. A unit test requires the current stub's digest to be in the list, so editing the stub
+  forces a list update, and older digests stay so earlier installs keep upgrading cleanly.
+- `--dry-run` prints `would create|replace`, `up to date` or `refuse` per path and changes nothing. A repeat
+  run reports `up to date` for each path.
+- `orch skill uninstall` removes the symlink only if it resolves to the canonical directory, and the canonical
+  directory only if it holds a shipped stub. `orch skill status` shows installed, outdated, modified, missing
+  or old-style symlink for each path.
+- `make install` runs `cargo install --path . --locked` then `orch skill install`.
 
 ## Not in v1
 

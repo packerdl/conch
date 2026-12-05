@@ -180,6 +180,30 @@ pub enum Command {
     },
     /// List the run's gates
     GateList,
+    /// Print or install the orch agent skill
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SkillCmd {
+    /// Print the usage guide embedded in this binary
+    Get,
+    /// Install the skill stub for Claude Code and other agents under $HOME
+    Install {
+        /// Print the plan and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Move a modified or foreign target aside as <name>.bak-<unix> instead of refusing
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove only what install created
+    Uninstall,
+    /// Show the state of each installed path
+    Status,
 }
 
 #[derive(Args)]

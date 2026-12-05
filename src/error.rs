@@ -32,6 +32,8 @@ pub enum DriverError {
 pub enum CliError {
     #[error("{0}")]
     Usage(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("timed out")]
     Timeout,
     #[error("{0} pane closed")]
@@ -59,6 +61,7 @@ pub fn exit_code(e: &anyhow::Error) -> i32 {
     if let Some(c) = e.downcast_ref::<CliError>() {
         return match c {
             CliError::Usage(_) => 2,
+            CliError::Conflict(_) => 5,
             CliError::Timeout => 4,
             CliError::PaneClosed(_) => 3,
         };
