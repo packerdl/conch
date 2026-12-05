@@ -24,7 +24,8 @@ The ignored Rex test creates its own throwaway session (`orch-test-<pid>`) and k
 - `driver/`: the `Driver` trait (spawn, send, read, stop, status, events, focused) with `rex` and `mock`
   implementations. Depends on `model` only. Handles are opaque `driver:...` strings stored with a `driver`
   column, so drivers can be swapped. `ORCH_DRIVER` selects one (default `rex`).
-- `cmd/`: one file per verb group; the only layer that sees both store and driver.
+- `cmd/`: one file per verb group; the only layer that sees both store and driver. Closed-run, settled-dispatch
+  and report-collision checks live in `store/` inside the write transaction, so racing processes cannot slip past them.
 - `wait.rs`: `check --wait`, the only blocking call. No daemon: it polls the mailbox and, for a coordinator,
   folds driver status events into mailbox rows via `store.apply_status`.
 - `delivery.rs`: typing messages into worker panes when they are idle (`send`, `reply`, and during `check --wait`).

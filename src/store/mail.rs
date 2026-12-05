@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Store, now_ms};
+use super::{Store, ensure_active, now_ms};
 use crate::error::StoreError;
 use crate::model::{MESSAGE_TYPES, Message};
 
@@ -20,6 +20,23 @@ fn message_from(r: &Row) -> rusqlite::Result<Message> {
         delivered_at: r.get("delivered_at")?,
         read_at: r.get("read_at")?,
     })
+}
+
+/// A worker whose dispatch left `running` (done, stopped, failed) may not post any more.
+fn ensure_running(conn: &Connection, dispatch_id: &str) -> Result<(), StoreError> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM dispatches WHERE id = ?1",
+            [dispatch_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        Some("running") | None => Ok(()),
+        Some(_) => Err(StoreError::Conflict(format!(
+            "dispatch {dispatch_id} already settled"
+        ))),
+    }
 }
 
 /// Shared by every write path that posts a message inside its own transaction.
@@ -74,6 +91,10 @@ impl Store {
             )));
         }
         let id = self.write(|tx| {
+            ensure_active(tx, run_id)?;
+            if let Some(d) = from.strip_prefix("dispatch:") {
+                ensure_running(tx, d)?;
+            }
             Ok(insert_message(
                 tx,
                 (run_id, from, to, kind),

@@ -53,7 +53,7 @@ pub enum Command {
         /// Task id
         #[arg(long)]
         task: String,
-        /// New status: pending, dispatched, completed, failed or cancelled
+        /// New status: pending, dispatched, completed, failed or cancelled (manual correction, normal flow sets it)
         #[arg(long)]
         status: Option<String>,
         /// Free-form note to store on the task
@@ -165,11 +165,11 @@ pub enum Command {
         /// The decision to make
         #[arg(long)]
         question: String,
-        /// Allowed choices, comma separated
+        /// Allowed choices, comma separated (optional: without it any --choice is accepted)
         #[arg(long, value_delimiter = ',')]
         options: Vec<String>,
     },
-    /// Resolve a gate with one of its options
+    /// Resolve a gate with one of its options (any text if it has none)
     GateResolve {
         /// Gate id
         #[arg(long)]
@@ -241,7 +241,7 @@ pub struct WorkerStart {
     /// Title for the task created from --spec or --spec-file (default: the spec's first line, cut at 80 characters)
     #[arg(long, conflicts_with = "task")]
     pub title: Option<String>,
-    /// Agent to run: claude, opencode, pi or codex
+    /// Agent to run: claude, opencode, pi or codex, or any name defined by ORCH_AGENT_<NAME>
     #[arg(long)]
     pub agent: String,
     /// Where the worker runs: `new` (a fresh git worktree, the default; falls back to your cwd outside git), `current` (your cwd) or `dispatch:<id>` (that worker's worktree)
@@ -256,6 +256,9 @@ pub struct WorkerStart {
     /// Never close the worker's pane automatically after it finishes
     #[arg(long)]
     pub keep_open: bool,
+    /// Allow `current` or `dispatch:<id>` to share a directory where another worker is still running
+    #[arg(long)]
+    pub allow_shared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,8 +291,8 @@ pub struct Send {
     /// Recipient address: run:<id> or dispatch:<id>
     #[arg(long)]
     pub to: String,
-    /// Message type: status, question, reply, worker_done, escalation or note
-    #[arg(long = "type")]
+    /// Message type: note or status
+    #[arg(long = "type", value_parser = ["note", "status"])]
     pub kind: String,
     /// Optional subject line
     #[arg(long)]

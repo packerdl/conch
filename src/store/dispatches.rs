@@ -1,8 +1,8 @@
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::mail::insert_message;
 use super::tasks::READY;
-use super::{Store, new_id, now_ms};
+use super::{Store, ensure_active, new_id, now_ms};
 use crate::error::StoreError;
 use crate::model::{Dispatch, WorkerStatus};
 
@@ -48,7 +48,52 @@ fn pane_note(id: &str, keep_open: bool, close_delay_ms: i64) -> String {
     }
 }
 
+/// Why a task cannot start: its status, unfinished deps and pending gates.
+fn not_ready_reasons(conn: &Connection, task_id: &str) -> Result<String, StoreError> {
+    let ids = |sql: &str, fmt: fn(String, String) -> String| -> Result<Vec<String>, StoreError> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([task_id], |r| Ok(fmt(r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let status: String =
+        conn.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |r| {
+            r.get(0)
+        })?;
+    let mut reasons = vec![];
+    if status != "pending" {
+        reasons.push(format!("status is {status}"));
+    }
+    let deps = ids(
+        "SELECT p.id, p.status FROM task_deps d JOIN tasks p ON p.id = d.dep_id
+         WHERE d.task_id = ?1 AND p.status != 'completed' ORDER BY p.id",
+        |id, st| format!("{id} ({st})"),
+    )?;
+    if !deps.is_empty() {
+        reasons.push(format!("waiting on deps: {}", deps.join(", ")));
+    }
+    let gates = ids(
+        "SELECT id, status FROM gates WHERE task_id = ?1 AND status = 'pending' ORDER BY id",
+        |id, st| format!("{id} {st}"),
+    )?;
+    if !gates.is_empty() {
+        reasons.push(format!("gated: {}", gates.join(", ")));
+    }
+    Ok(reasons.join("; "))
+}
+
 impl Store {
+    /// A running dispatch working in `path`, if any (any run: a directory is shared across runs too).
+    pub fn running_in_worktree(&self, path: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM dispatches WHERE worktree = ?1 AND status = 'running' ORDER BY created_at, rowid LIMIT 1",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Claims a ready task: inserts a `running` dispatch (no handle yet) and marks the task `dispatched`.
     /// Runs before the driver spawn so two racing starters cannot both win.
     pub fn begin_dispatch(
@@ -61,6 +106,7 @@ impl Store {
     ) -> Result<Dispatch, StoreError> {
         let id = new_id("dsp");
         self.write(|tx| {
+            ensure_active(tx, run_id)?;
             let ready: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) FROM tasks t WHERE t.id = ?1 AND {READY}"),
                 [task_id],
@@ -72,7 +118,10 @@ impl Store {
                 return Err(if exists == 0 {
                     StoreError::NotFound(format!("task {task_id}"))
                 } else {
-                    StoreError::Conflict(format!("task {task_id} is not ready"))
+                    StoreError::Conflict(format!(
+                        "task {task_id} is not ready: {}",
+                        not_ready_reasons(tx, task_id)?
+                    ))
                 });
             }
             let retry_of: Option<String> = tx
@@ -177,10 +226,25 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
+            ensure_active(tx, &run_id)?;
             if status != "running" {
                 return Err(StoreError::Conflict(format!(
-                    "dispatch {id} already {status}"
+                    "dispatch {id} already settled"
                 )));
+            }
+            if let Some(p) = report_path {
+                let other: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM dispatches WHERE run_id = ?1 AND id != ?2 AND report_path = ?3",
+                        params![run_id, id, p],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(other) = other {
+                    return Err(StoreError::Conflict(format!(
+                        "report path {p} is already the report of dispatch {other}, write yours elsewhere (default: .orch/{id}.md)"
+                    )));
+                }
             }
             let now = now_ms();
             tx.execute(

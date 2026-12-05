@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Store, new_id, now_ms};
+use super::{Store, ensure_active, new_id, now_ms};
 use crate::error::StoreError;
 use crate::model::Gate;
 
@@ -36,6 +36,7 @@ impl Store {
                 .query_row("SELECT run_id FROM tasks WHERE id = ?1", [task_id], |r| r.get(0))
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+            ensure_active(tx, &run_id)?;
             tx.execute(
                 "INSERT INTO gates (id, run_id, task_id, question, options, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![id, run_id, task_id, question, opts, now_ms()],
@@ -66,6 +67,7 @@ impl Store {
 
     pub fn resolve_gate(&mut self, id: &str, choice: &str) -> Result<Gate, StoreError> {
         let gate = self.get_gate(id)?;
+        self.require_active(&gate.run_id)?;
         if !gate.options.is_empty() && !gate.options.iter().any(|o| o == choice) {
             return Err(StoreError::Invalid(format!(
                 "choice must be one of: {}",
@@ -73,6 +75,7 @@ impl Store {
             )));
         }
         self.write(|tx| {
+            ensure_active(tx, &gate.run_id)?;
             let n = tx.execute(
                 "UPDATE gates SET status = 'resolved', choice = ?2, resolved_at = ?3 WHERE id = ?1 AND status = 'pending'",
                 params![id, choice, now_ms()],

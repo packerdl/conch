@@ -42,11 +42,14 @@ impl Wait<'_> {
         Ok(())
     }
 
-    /// `; still running: dsp_x (opencode, 3m12s), ...` for a coordinator, else empty.
+    /// `; still running: dsp_x (opencode, 3m12s), ...` or `; no workers running` for a coordinator, else empty.
     fn outstanding(&self, store: &Store) -> String {
+        if !self.coordinator {
+            return String::new();
+        }
         let running = match store.list_dispatches(self.run_id, true) {
-            Ok(r) if self.coordinator && !r.is_empty() => r,
-            _ => return String::new(),
+            Ok(r) if !r.is_empty() => r,
+            _ => return "; no workers running".into(),
         };
         let items: Vec<String> = running
             .iter()

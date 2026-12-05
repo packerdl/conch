@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Store, new_id, now_ms};
+use super::{Store, ensure_active, new_id, now_ms};
 use crate::error::StoreError;
 use crate::model::{TASK_STATUSES, Task};
 
@@ -51,6 +51,7 @@ impl Store {
     ) -> Result<Task, StoreError> {
         let id = new_id("tsk");
         self.write(|tx| {
+            ensure_active(tx, run_id)?;
             for other in deps.iter().map(String::as_str).chain(parent) {
                 let found: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM tasks WHERE id = ?1 AND run_id = ?2",
@@ -141,6 +142,10 @@ impl Store {
             return Err(StoreError::Invalid(format!("unknown task status {s}")));
         }
         self.write(|tx| {
+            let run: Option<String> = tx
+                .query_row("SELECT run_id FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            ensure_active(tx, &run.ok_or_else(|| StoreError::NotFound(format!("task {id}")))?)?;
             let n = tx.execute(
                 "UPDATE tasks SET status = COALESCE(?2, status), note = COALESCE(?3, note), updated_at = ?4 WHERE id = ?1",
                 params![id, status, note, now_ms()],

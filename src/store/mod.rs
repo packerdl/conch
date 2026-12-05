@@ -10,7 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use rusqlite_migration::{M, Migrations};
 
 pub use runs::StatusTable;
@@ -29,6 +29,20 @@ fn migrations() -> Migrations<'static> {
             "../../migrations/0003_delayed_close_delivery.sql"
         )),
     ])
+}
+
+/// Closed runs are read-only: every mutating verb calls this first, inside its transaction.
+pub(super) fn ensure_active(conn: &Connection, run_id: &str) -> Result<(), StoreError> {
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM runs WHERE id = ?1", [run_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match status.as_deref() {
+        Some("active") => Ok(()),
+        Some(_) => Err(StoreError::Conflict(format!("run {run_id} is closed"))),
+        None => Err(StoreError::NotFound(format!("run {run_id}"))),
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -55,6 +69,11 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrations().to_latest(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// Exit 5 `run <id> is closed` unless the run is active, for checks before any other work.
+    pub fn require_active(&self, run_id: &str) -> Result<(), StoreError> {
+        ensure_active(&self.conn, run_id)
     }
 
     /// Runs `f` in an IMMEDIATE transaction. Callers must not call a driver inside `f`.

@@ -134,7 +134,8 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
          - Then end your turn. The answer is typed into your session. If told you have messages, run \"${{ORCH_BIN:-orch}}\" check.\n\
          - Before you finish, run \"${{ORCH_BIN:-orch}}\" check in case the coordinator sent you notes.\n\
          - When you are finished, run: \"${{ORCH_BIN:-orch}}\" done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
-           --report is the path of a markdown write-up with details, not a code file.\n\
+           --report is the path of a markdown write-up with details, not a code file. Write it to .orch/{dispatch_id}.md in your working directory (create .orch/) so reports never collide.\n\
+         - After done, stop: make no further changes or commits.\n\
          - If a check, test or build fails, still report it with --outcome failed and say what failed.\n\
          - Never claim success without evidence, such as passing test output.\n\n\
          # Task spec\n\n{spec}\n",
@@ -195,24 +196,8 @@ fn spawn(
 
 pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
     let run = ctx.run_id()?;
-    let task = match &a.task {
-        Some(id) => {
-            let t = ctx.store.get_task(id)?;
-            if t.run_id != run {
-                return Err(StoreError::NotFound(format!("task {id} in run {run}")).into());
-            }
-            t
-        }
-        None => {
-            let spec = read_text(a.spec.clone(), a.spec_file.as_deref())?;
-            let title = a.title.clone().unwrap_or_else(|| {
-                let first = spec.lines().map(str::trim).find(|l| !l.is_empty());
-                truncate_words(first.unwrap_or("task"), 80)
-            });
-            ctx.store.create_task(&run, &title, &spec, &[], None)?
-        }
-    };
-    // Resolved before claiming the task so a bad `dispatch:<id>` leaves no failed dispatch behind.
+    ctx.store.require_active(&run)?;
+    // Resolved before creating or claiming a task so a bad or busy worktree leaves nothing behind.
     let reuse = match &a.worktree {
         Worktree::Current => Some(std::env::current_dir()?),
         Worktree::New => {
@@ -233,6 +218,32 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
             Some(PathBuf::from(path))
         }
     };
+    if let Some(path) = shared_path(&a.worktree, &reuse)
+        && !a.allow_shared
+        && let Some(other) = ctx.store.running_in_worktree(path)?
+    {
+        return Err(StoreError::Conflict(format!(
+            "dispatch {other} is already running in {path}, wait for it to finish or pass --allow-shared"
+        ))
+        .into());
+    }
+    let task = match &a.task {
+        Some(id) => {
+            let t = ctx.store.get_task(id)?;
+            if t.run_id != run {
+                return Err(StoreError::NotFound(format!("task {id} in run {run}")).into());
+            }
+            t
+        }
+        None => {
+            let spec = read_text(a.spec.clone(), a.spec_file.as_deref())?;
+            let title = a.title.clone().unwrap_or_else(|| {
+                let first = spec.lines().map(str::trim).find(|l| !l.is_empty());
+                truncate_words(first.unwrap_or("task"), 80)
+            });
+            ctx.store.create_task(&run, &title, &spec, &[], None)?
+        }
+    };
     let driver = driver_by_name(&Ctx::current_driver_name())?;
     let d = ctx
         .store
@@ -250,6 +261,14 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
             ctx.store.fail_spawn(&d.id)?;
             Err(e)
         }
+    }
+}
+
+/// The directory a `current` or `dispatch:<id>` worker would share with others, if any.
+fn shared_path<'a>(w: &Worktree, reuse: &'a Option<PathBuf>) -> Option<&'a str> {
+    match w {
+        Worktree::Current | Worktree::Dispatch(_) => reuse.as_deref().and_then(Path::to_str),
+        Worktree::New => None,
     }
 }
 
@@ -378,7 +397,10 @@ pub fn read(ctx: &Ctx, id: &str, lines: usize, raw: bool) -> anyhow::Result<()> 
     let out = driver_by_name(&d.driver)?
         .read(&handle_of(&d)?, lines)
         .map_err(|e| pane_gone(id, e))?;
-    let human = if raw { out.clone() } else { clean(&out) };
+    let mut human = if raw { out.clone() } else { clean(&out) };
+    if human.trim().is_empty() {
+        human = "(no output)".into();
+    }
     emit(ctx.json, &serde_json::json!({ "output": out }), &human)
 }
 

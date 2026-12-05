@@ -782,7 +782,9 @@ fn run_close_closes_keep_open_panes_and_closed_run_has_nothing_ready() {
     assert_eq!(env.mock().stopped, vec![s(&a, "handle")]);
     assert!(env.show(&a)["closed_at"].is_i64());
 
-    env.json(&["task-update", "--task", &task, "--status", "pending"]);
+    env.cmd(&["task-update", "--task", &task, "--status", "pending"])
+        .assert()
+        .code(5);
     assert!(env.ready().is_empty());
     assert_eq!(env.text(&["task-list", "--ready"]).trim(), "no ready tasks");
     env.cmd(&["worker-start", "--task", &task, "--agent", "claude"])
@@ -832,7 +834,11 @@ fn worktree_current_is_recorded_and_dispatch_worktree_is_reused() {
     let a: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(s(&a, "worktree"), sub.to_string_lossy());
 
-    let b = env.start(&["--worktree", &format!("dispatch:{}", s(&a, "id"))]);
+    let b = env.start(&[
+        "--worktree",
+        &format!("dispatch:{}", s(&a, "id")),
+        "--allow-shared",
+    ]);
     assert_eq!(s(&b, "worktree"), s(&a, "worktree"));
     assert_eq!(env.mock().spawned[1].spec.cwd, sub);
 
@@ -1259,14 +1265,17 @@ fn check_wait_timeout_lists_what_is_still_running() {
         .code(4);
     assert_eq!(out.get_output().stderr, b"orch: timed out\n");
 
-    // Nothing running, nothing listed.
+    // Nothing running, and it says so.
     env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
     env.json(&["worker-stop", "--dispatch", &s(&b, "id")]);
     let out = env
         .cmd(&["check", "--wait", "--timeout", "1"])
         .assert()
         .code(4);
-    assert_eq!(out.get_output().stderr, b"orch: timed out\n");
+    assert_eq!(
+        out.get_output().stderr,
+        b"orch: timed out; no workers running\n"
+    );
 }
 
 #[test]
@@ -1294,4 +1303,284 @@ fn worker_start_prints_the_task_title() {
         "claude",
     ]);
     assert!(out.contains("\ntitle: first line of the spec"), "{out}");
+}
+
+fn err(a: assert_cmd::assert::Assert, code: i32) -> String {
+    String::from_utf8(a.code(code).get_output().stderr.clone()).unwrap()
+}
+
+impl Env {
+    /// A worker call for `d` that may fail.
+    fn as_worker(&self, d: &Value, args: &[&str]) -> assert_cmd::assert::Assert {
+        self.cmd(args)
+            .env("ORCH_DISPATCH", s(d, "id"))
+            .env("ORCH_TASK", s(d, "task_id"))
+            .assert()
+    }
+}
+
+#[test]
+fn closed_runs_are_read_only() {
+    let mut env = Env::new();
+    let run = env.run();
+    let a = env.start(&[]);
+    let pending = s(
+        &env.json(&["task-create", "--title", "t", "--spec", "s"]),
+        "id",
+    );
+    let gate = s(
+        &env.json(&["gate-create", "--task", &pending, "--question", "q?"]),
+        "id",
+    );
+    let ask = env.worker_json(&s(&a, "id"), &s(&a, "task_id"), &["ask", "--question", "q"]);
+    let ask = ask["id"].as_i64().unwrap().to_string();
+    env.json(&["run-close", "--force"]);
+
+    let want = format!("run {run} is closed");
+    let verbs: Vec<Vec<&str>> = vec![
+        vec!["task-create", "--title", "x", "--spec", "y"],
+        vec!["task-update", "--task", &pending, "--status", "pending"],
+        vec!["worker-start", "--task", &pending, "--agent", "claude"],
+        vec!["worker-start", "--spec", "y", "--agent", "claude"],
+        vec!["send", "--to", "run:x", "--type", "note", "--body", "b"],
+        vec!["reply", "--id", &ask, "--body", "b"],
+        vec!["gate-create", "--task", &pending, "--question", "q"],
+        vec!["gate-resolve", "--gate", &gate, "--choice", "yes"],
+    ];
+    for v in verbs {
+        let e = err(env.cmd(&v).assert(), 5);
+        assert!(e.contains(&want), "{v:?}: {e}");
+    }
+    for v in [
+        vec!["ask", "--question", "q"],
+        vec!["done", "--outcome", "failed"],
+        vec!["send", "--to", "run:x", "--type", "note", "--body", "b"],
+    ] {
+        let e = err(env.as_worker(&a, &v), 5);
+        assert!(e.contains(&want), "{v:?}: {e}");
+    }
+    assert_eq!(env.json(&["task-list"]).as_array().unwrap().len(), 2);
+    env.json(&["run-show"]);
+    env.json(&["worker-list"]);
+    env.json(&["gate-list"]);
+    env.json(&["inbox"]);
+}
+
+#[test]
+fn settled_dispatches_cannot_post() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.done(&a, &[]);
+    let want = format!("dispatch {} already settled", s(&a, "id"));
+    for v in [
+        vec!["send", "--to", "run:x", "--type", "note", "--body", "b"],
+        vec!["ask", "--question", "q"],
+        vec!["done", "--outcome", "failed"],
+    ] {
+        let e = err(env.as_worker(&a, &v), 5);
+        assert!(e.contains(&want), "{v:?}: {e}");
+    }
+    // Only the done message exists, and the coordinator can still talk.
+    assert_eq!(types(&env.json(&["check"])), ["worker_done"]);
+    env.json(&[
+        "send",
+        "--to",
+        &format!("dispatch:{}", s(&a, "id")),
+        "--type",
+        "note",
+        "--body",
+        "b",
+    ]);
+}
+
+#[test]
+fn workers_default_to_a_per_dispatch_report_and_reports_cannot_collide() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let b = env.start(&[]);
+    let prompt = env.text(&["worker-show", "--dispatch", &s(&a, "id"), "--prompt"]);
+    assert!(
+        prompt.contains(&format!(".orch/{}.md", s(&a, "id"))),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("make no further changes or commits"),
+        "{prompt}"
+    );
+
+    // No --report changes nothing.
+    let c = env.start(&[]);
+    env.done(&c, &[]);
+    assert!(env.show(&c)["report_path"].is_null());
+
+    env.done(&a, &["--report", "REPORT.md"]);
+    let e = err(
+        env.as_worker(
+            &b,
+            &["done", "--outcome", "succeeded", "--report", "REPORT.md"],
+        ),
+        5,
+    );
+    assert!(e.contains("report path") && e.contains(&s(&a, "id")), "{e}");
+    assert_eq!(s(&env.show(&b), "status"), "running");
+    env.done(&b, &["--report", ".orch/b.md"]);
+    assert_eq!(s(&env.show(&b), "status"), "succeeded");
+}
+
+#[test]
+fn send_type_is_note_or_status() {
+    let mut env = Env::new();
+    let run = env.run();
+    let to = format!("run:{run}");
+    for bad in ["worker_done", "escalation", "question", "reply", "bogus"] {
+        let e = err(
+            env.cmd(&["send", "--to", &to, "--type", bad, "--body", "b"])
+                .assert(),
+            2,
+        );
+        assert!(e.contains("note") && e.contains("status"), "{e}");
+    }
+    for ok in ["note", "status"] {
+        env.json(&["send", "--to", &to, "--type", ok, "--body", "b"]);
+    }
+    // Workers keep their own types.
+    let a = env.start(&[]);
+    env.worker_json(&s(&a, "id"), &s(&a, "task_id"), &["ask", "--question", "q"]);
+    env.done(&a, &[]);
+    assert_eq!(
+        types(&env.json(&["check"])),
+        ["note", "status", "question", "worker_done"]
+    );
+}
+
+#[test]
+fn shared_worktrees_need_allow_shared_while_another_worker_runs() {
+    let mut env = Env::new();
+    env.run();
+    let sub = env.dir.path().join("wt");
+    std::fs::create_dir(&sub).unwrap();
+    let start = |args: &[&str]| {
+        let mut full = vec!["worker-start", "--spec", "x", "--agent", "claude"];
+        full.extend(args);
+        full.push("--json");
+        env.cmd(&full).current_dir(&sub).assert()
+    };
+    let a: Value = serde_json::from_slice(
+        &start(&["--worktree", "current"])
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let a_id = s(&a, "id");
+    let via = format!("dispatch:{a_id}");
+    for wt in [via.as_str(), "current"] {
+        let e = err(start(&["--worktree", wt]), 5);
+        assert!(e.contains(&a_id) && e.contains("--allow-shared"), "{e}");
+    }
+    // Nothing was left behind by the refusals, not even a task.
+    assert_eq!(env.json(&["worker-list"]).as_array().unwrap().len(), 1);
+    assert_eq!(env.json(&["task-list"]).as_array().unwrap().len(), 1);
+    start(&["--worktree", &via, "--allow-shared"]).success();
+
+    env.json(&["worker-stop", "--dispatch", &a_id]);
+    let list = env.json(&["worker-list"]);
+    let other = s(&list[1], "id");
+    env.json(&["worker-stop", "--dispatch", &other]);
+    // Chained after the writer has finished, no flag needed.
+    start(&["--worktree", &via]).success();
+}
+
+#[test]
+fn not_ready_says_why() {
+    let mut env = Env::new();
+    env.run();
+    let task = |extra: &[&str]| {
+        let mut args = vec!["task-create", "--title", "t", "--spec", "s"];
+        args.extend(extra);
+        s(&env.json(&args), "id")
+    };
+    let a = task(&[]);
+    let b = task(&["--deps", &a]);
+    let c = task(&[]);
+    let g1 = s(
+        &env.json(&["gate-create", "--task", &c, "--question", "q"]),
+        "id",
+    );
+    let d = task(&["--deps", &a]);
+    let g2 = s(
+        &env.json(&["gate-create", "--task", &d, "--question", "q"]),
+        "id",
+    );
+    let start = |t: &str| {
+        err(
+            env.cmd(&["worker-start", "--task", t, "--agent", "claude"])
+                .assert(),
+            5,
+        )
+    };
+    let e = start(&b);
+    assert!(
+        e.contains(&format!("waiting on deps: {a} (pending)")) && !e.contains("gated"),
+        "{e}"
+    );
+    let e = start(&c);
+    assert!(
+        e.contains(&format!("gated: {g1} pending")) && !e.contains("deps"),
+        "{e}"
+    );
+    let e = start(&d);
+    assert!(
+        e.contains(&format!(
+            "waiting on deps: {a} (pending); gated: {g2} pending"
+        )),
+        "{e}"
+    );
+}
+
+#[test]
+fn small_output_and_help_gaps() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    assert_eq!(
+        env.text(&["worker-read", "--dispatch", &s(&a, "id")])
+            .trim(),
+        "(no output)"
+    );
+    assert_eq!(
+        env.json(&["worker-read", "--dispatch", &s(&a, "id")])["output"],
+        ""
+    );
+
+    // A gate without options takes any choice.
+    let g = s(
+        &env.json(&[
+            "gate-create",
+            "--task",
+            &s(&a, "task_id"),
+            "--question",
+            "which?",
+        ]),
+        "id",
+    );
+    let r = env.json(&["gate-resolve", "--gate", &g, "--choice", "anything at all"]);
+    assert_eq!(s(&r, "choice"), "anything at all");
+
+    let help = |v: &str| {
+        String::from_utf8(
+            cargo_bin_cmd!("orch")
+                .args([v, "-h"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap()
+    };
+    assert!(help("worker-start").contains("ORCH_AGENT_<NAME>"));
+    assert!(help("gate-create").contains("optional"));
 }
