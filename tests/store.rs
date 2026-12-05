@@ -1,9 +1,9 @@
-use agent_orchestration::error::StoreError;
-use agent_orchestration::store::Store;
+use conch::error::StoreError;
+use conch::store::Store;
 
 fn open() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("orch.db")).unwrap();
+    let store = Store::open(&dir.path().join("conch.db")).unwrap();
     (dir, store)
 }
 
@@ -18,7 +18,7 @@ fn ready_ids(s: &Store, run: &str) -> Vec<String> {
 #[test]
 fn migrations_apply_on_fresh_db_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("nested/orch.db");
+    let path = dir.path().join("nested/conch.db");
     let mut s = Store::open(&path).unwrap();
     let run = s.create_run("obj").unwrap();
     drop(s);

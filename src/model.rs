@@ -58,7 +58,7 @@ pub struct Dispatch {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub settled_at: Option<i64>,
-    /// When orch closed the pane, if it did.
+    /// When conch closed the pane, if it did.
     pub closed_at: Option<i64>,
     /// When the pane is due to close, set when the dispatch settles (never for `keep_open`).
     pub close_at: Option<i64>,

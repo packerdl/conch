@@ -26,9 +26,9 @@ not default to the caller's session. Do not send input to the caller's own pane.
 - A block id only resolves inside its session. `rex block call|send|capture|close -b <block>` without
   `-s <session>` fails with `block target ... not found` unless the block is the caller's own `$REX_BLOCK`
   session. `-s` takes a label, a session id, or a block id (the block's session). So the handle `rex:<block_id>`
-  needs a session at call time: `ORCH_REX_SESSION`, else `$REX_BLOCK`. One session per process is assumed.
+  needs a session at call time: `CONCH_REX_SESSION`, else `$REX_BLOCK`. One session per process is assumed.
 - Close one block with `rex block close -s <session> <block>`. `rex kill` ends a whole session, never use it on a
-  session orch did not create. A closed block then reports `not found` (exit 3).
+  session conch did not create. A closed block then reports `not found` (exit 3).
 - `rex block call process` returns `last_exit: null` while the child runs and `{"exit_code":N,"error":...}` after
   it exits. With `--keep-open` the block stays and `program_status` keeps its last record (for example `done`)
   after the exit, so check `last_exit` first.
@@ -36,8 +36,8 @@ not default to the caller's session. Do not send input to the caller's own pane.
   driver treats as Working.
 - A `state=` report with an empty state produced no `program_status_removed` event, so removal is unobserved.
 - `rex events` keeps running after its reader goes away until its next event, so the driver runs it under a
-  small `sh` wrapper that kills it when orch's pipe closes. `program_status_changed` for `done` is followed by
-  `child_exited` when the worker exits, so a worker that ends in `done` without `orch done` escalates twice.
+  small `sh` wrapper that kills it when conch's pipe closes. `program_status_changed` for `done` is followed by
+  `child_exited` when the worker exits, so a worker that ends in `done` without `conch done` escalates twice.
 - `rex send` reads text from stdin when no TEXT argument is given, which the driver uses to avoid flag parsing.
 - argv elements with spaces survive `rex run -- ...` intact.
 - Focus: `rex session inspect <session> --json` has `active_window_id`, `windows[].focused_block_id` and `clients[]`

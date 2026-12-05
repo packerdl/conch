@@ -93,7 +93,7 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// `--run` flag (or `ORCH_RUN`, which clap folds into the flag), else the single active run.
+    /// `--run` flag (or `CONCH_RUN`, which clap folds into the flag), else the single active run.
     pub fn resolve_run(&self, flag: Option<&str>) -> Result<String, StoreError> {
         if let Some(id) = flag.filter(|s| !s.is_empty()) {
             return Ok(self.get_run(id)?.id);
@@ -106,10 +106,10 @@ impl Store {
         match active.len() {
             1 => Ok(active.remove(0).id),
             0 => Err(StoreError::Invalid(
-                "no active run, pass --run or set ORCH_RUN".into(),
+                "no active run, pass --run or set CONCH_RUN".into(),
             )),
             n => Err(StoreError::Invalid(format!(
-                "{n} active runs, pass --run or set ORCH_RUN"
+                "{n} active runs, pass --run or set CONCH_RUN"
             ))),
         }
     }

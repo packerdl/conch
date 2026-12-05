@@ -1,6 +1,6 @@
-# orch design
+# conch design
 
-`orch` is a harness-agnostic orchestration CLI for coding agents (Claude Code, OpenCode, Pi, Codex).
+`conch` is a harness-agnostic orchestration CLI for coding agents (Claude Code, OpenCode, Pi, Codex).
 A coordinator agent splits work into tasks, starts worker agents, exchanges messages with them and
 blocks until something needs its attention. It is modeled on Orca IDE's `orca orchestration`, without
 being tied to a terminal app: terminal control lives behind a swappable `Driver`.
@@ -11,9 +11,9 @@ being tied to a terminal app: terminal control lives behind a swappable `Driver`
 - `driver`: the `Driver` trait plus implementations (`rex`, `mock`). Depends on `model` only.
 - `cmd`, `wait`, `reap`, `delivery`: the verbs and the helpers behind them (blocking wait, delayed pane close,
   typing messages into workers). The only code that sees both the store and a driver.
-- `guides/orch.md`: the full guide that teaches agents the verbs and conventions. Mentions no driver. Embedded
-  in the binary and printed by `orch skill get`.
-- `skills/orch/SKILL.md`: a short stub (name, description, "run `orch skill get`"), also embedded. `skill`
+- `guides/conch.md`: the full guide that teaches agents the verbs and conventions. Mentions no driver. Embedded
+  in the binary and printed by `conch skill get`.
+- `skills/conch/SKILL.md`: a short stub (name, description, "run `conch skill get`"), also embedded. `skill`
   verbs touch no run state, so they run before the database is opened.
 
 ## Driver contract
@@ -38,21 +38,21 @@ pub trait Driver {
 a run started under one driver stays readable after switching. The core maps an agent name to `argv`;
 drivers never know which harness they are running.
 
-Driver selection: `ORCH_DRIVER` env, default `rex`. `mock` exists for tests.
+Driver selection: `CONCH_DRIVER` env, default `rex`. `mock` exists for tests.
 
 ## Identity and addressing
 
 - A run's coordinator mailbox is `run:<run_id>`. A worker's mailbox is `dispatch:<dispatch_id>`.
-- Workers get `ORCH_RUN`, `ORCH_DISPATCH`, `ORCH_TASK`, `ORCH_DB` and `ORCH_BIN` in their environment at spawn.
-  `ORCH_BIN` is the absolute path of the running binary (`current_exe`), so a worker runs the same build as its
-  coordinator even when another `orch` is first on `PATH`. The worker preamble shows its commands as
-  `"${ORCH_BIN:-orch}" <verb>` for that reason.
-- Run resolution for any verb: `--run` flag, else `ORCH_RUN`, else the single active run (error if zero or several).
-- Sender resolution: `ORCH_DISPATCH` set means `dispatch:<id>`, else `run:<id>`.
+- Workers get `CONCH_RUN`, `CONCH_DISPATCH`, `CONCH_TASK`, `CONCH_DB` and `CONCH_BIN` in their environment at spawn.
+  `CONCH_BIN` is the absolute path of the running binary (`current_exe`), so a worker runs the same build as its
+  coordinator even when another `conch` is first on `PATH`. The worker preamble shows its commands as
+  `"${CONCH_BIN:-conch}" <verb>` for that reason.
+- Run resolution for any verb: `--run` flag, else `CONCH_RUN`, else the single active run (error if zero or several).
+- Sender resolution: `CONCH_DISPATCH` set means `dispatch:<id>`, else `run:<id>`.
 
 ## State
 
-DB path: `ORCH_DB`, else `$XDG_STATE_HOME/orch/orch.db`, else `~/.local/state/orch/orch.db`.
+DB path: `CONCH_DB`, else `$XDG_STATE_HOME/conch/conch.db`, else `~/.local/state/conch/conch.db`.
 Every connection: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Every write uses an
 `IMMEDIATE` transaction. Never hold a transaction across a driver call. Times are unix milliseconds.
 IDs are a prefix plus a short random suffix (`run_`, `tsk_`, `dsp_`, `gate_`); message IDs are integers.
@@ -67,8 +67,8 @@ driver status seen, stored as encoded JSON and emitted as a JSON value) to dedup
 Settling a dispatch (`done`, an `Exited` escalation, `worker-stop`, `run-close --force`) clears `last_status`
 to null, so a settled dispatch never shows a stale `Working`.
 They also record `worktree` (the directory the worker ran in, always set), `keep_open`, `summary` and
-`report_path` (from `orch done`), `started_at`/`settled_at`, `close_at` (when the pane is due to close) and
-`closed_at` (when orch closed it). A pane is open while the dispatch has a handle and no `closed_at`.
+`report_path` (from `conch done`), `started_at`/`settled_at`, `close_at` (when the pane is due to close) and
+`closed_at` (when conch closed it). A pane is open while the dispatch has a handle and no `closed_at`.
 Messages record `created_at`, `delivered_at` (typed into the worker's terminal, or read by the recipient) and `read_at`.
 
 A task only counts as ready while its run is `active`. A closed run is read-only: `task-create`, `task-update`,
@@ -85,36 +85,36 @@ Exit codes: 0 ok, 2 usage, 3 not found, 4 timeout, 5 conflict (e.g. not ready, a
 
 | Verb | Does |
 |---|---|
-| `run-create --objective` | Creates an active run, prints its id, then a second line `export ORCH_RUN=<id>` (JSON is just the run) |
+| `run-create --objective` | Creates an active run, prints its id, then a second line `export CONCH_RUN=<id>` (JSON is just the run) |
 | `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates, unread coordinator messages and messages not yet delivered to running workers |
-| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. It lists the workers it stopped, the tasks it cancelled (`cancelled task <id> (was dispatched): <title>`) and every settled worker's pane it closed (`closed pane <dispatch> (succeeded)`), or prints `nothing to stop or cancel`. JSON adds `closed_panes`. Worktrees and `orch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
+| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. It lists the workers it stopped, the tasks it cancelled (`cancelled task <id> (was dispatched): <title>`) and every settled worker's pane it closed (`closed pane <dispatch> (succeeded)`), or prints `nothing to stop or cancel`. JSON adds `closed_panes`. Worktrees and `conch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
 | `task-create --title --spec/--spec-file [--deps a,b] [--parent]` | |
 | `task-list [--ready] [--status]` | A pending task held by a gate shows as `pending (gated)`, JSON has `gated: true` |
 | `task-update --task [--status] [--note]` | `--status` is manual correction (for example back to `pending` to retry), normal flow sets task status itself |
-| `worker-start (--task \| --spec \| --spec-file) [--title] --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, titled `--title` or else the spec's first non-empty line cut at a word boundary to at most 80 characters with an ellipsis (`--title` with `--task` is a usage error), refuses if not ready (exit 5, naming the cause: `waiting on deps: tsk_a (pending), ...` and/or `gated: gate_x pending`), resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched`. Shared worktree guard: `dispatch:<id>`, and `current` when the cwd equals a recorded worktree, exit 5 naming a dispatch that is still `running` in that directory, unless `--allow-shared`. The worktree is resolved and guarded before any task is created, so a refusal leaves nothing behind. `new` is never guarded, including its outside-git fallback to the cwd. `--agent` accepts any name defined by `ORCH_AGENT_<NAME>` |
-| `worker-list`, `worker-show --dispatch [--prompt]` | Include live `driver_status` for running workers (queried from the driver on each call; `last_status` is the last event `check --wait` recorded, used for dedupe). Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path, with the full task title (only `task-list` cuts titles, at a word boundary with an ellipsis). `--prompt` prints the exact prompt text orch sent, read from the stored prompt file (JSON mode adds it as `prompt`), exit 3 if the file is gone |
+| `worker-start (--task \| --spec \| --spec-file) [--title] --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, titled `--title` or else the spec's first non-empty line cut at a word boundary to at most 80 characters with an ellipsis (`--title` with `--task` is a usage error), refuses if not ready (exit 5, naming the cause: `waiting on deps: tsk_a (pending), ...` and/or `gated: gate_x pending`), resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched`. Shared worktree guard: `dispatch:<id>`, and `current` when the cwd equals a recorded worktree, exit 5 naming a dispatch that is still `running` in that directory, unless `--allow-shared`. The worktree is resolved and guarded before any task is created, so a refusal leaves nothing behind. `new` is never guarded, including its outside-git fallback to the cwd. `--agent` accepts any name defined by `CONCH_AGENT_<NAME>` |
+| `worker-list`, `worker-show --dispatch [--prompt]` | Include live `driver_status` for running workers (queried from the driver on each call; `last_status` is the last event `check --wait` recorded, used for dedupe). Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path, with the full task title (only `task-list` cuts titles, at a word boundary with an ellipsis). `--prompt` prints the exact prompt text conch sent, read from the stored prompt file (JSON mode adds it as `prompt`), exit 3 if the file is gone |
 | `worker-read --dispatch [--lines] [--raw]` | Human output trims trailing whitespace, drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything. Prints `(no output)` when the cleaned output is empty (JSON `output` stays empty). Exit 3 with `<dispatch> pane closed` when the pane is closed or the driver no longer knows the block, the same plain message delivery warnings use |
 | `worker-stop --dispatch` | Closes the pane through the driver now. A running dispatch becomes `stopped` (task back to `pending`) and prints `<id> stopped, pane closed`. A settled dispatch keeps its status and prints `<id> pane closed (status unchanged: succeeded)`. Exit 5 if the pane is already closed |
 | `worker-keep-open --dispatch` | Sets `keep_open` and clears `close_at`, on a running or settled worker. Exit 5 if the pane is already closed |
 | `worker-reap --dispatch` | Hidden. The detached reaper, see Delayed pane close |
-| `send --to <addr> --type <t> [--subject] (--body \| --body-file)` | `--type` is `note` or `status` only (exit 2 otherwise). The other message types (`question`, `reply`, `worker_done`, `escalation`) are posted by `ask`, `reply`, `done` and orch itself. To `dispatch:<id>` it is delivered like a reply, see Message delivery |
+| `send --to <addr> --type <t> [--subject] (--body \| --body-file)` | `--type` is `note` or `status` only (exit 2 otherwise). The other message types (`question`, `reply`, `worker_done`, `escalation`) are posted by `ask`, `reply`, `done` and conch itself. To `dispatch:<id>` it is delivered like a reply, see Message delivery |
 | `inbox [--to <addr>]` | Lists every message to an address (default: the caller's mailbox), read or not, with created, delivered and read times |
-| `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done` (its last line says `pane closes in Ns; keep it with: orch worker-keep-open --dispatch <id>`, `pane kept open` or `pane closes now`, and the `Exited` escalation ends the same way), settles the dispatch and task, storing `--summary` and `--report` on the dispatch, the report path resolved against the worker's cwd and made absolute in both the dispatch record and the `worker_done` body. `--report` is optional and takes any path (the worker preamble suggests `.orch/<dispatch_id>.md` in the worker's cwd, so concurrent workers never collide). Exit 5 if another dispatch of the run already has that absolute `report_path` |
+| `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done` (its last line says `pane closes in Ns; keep it with: conch worker-keep-open --dispatch <id>`, `pane kept open` or `pane closes now`, and the `Exited` escalation ends the same way), settles the dispatch and task, storing `--summary` and `--report` on the dispatch, the report path resolved against the worker's cwd and made absolute in both the dispatch record and the `worker_done` body. `--report` is optional and takes any path (the worker preamble suggests `.conch/<dispatch_id>.md` in the worker's cwd, so concurrent workers never collide). Exit 5 if another dispatch of the run already has that absolute `report_path` |
 | `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
 | `reply --id <msg> --body` | Sends `reply` to the asker and delivers it to its worker like `send` |
-| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes. On timeout (exit 4) a coordinator's message lists the running workers, `orch: timed out; still running: dsp_x (opencode, 3m12s), dsp_y (claude, 40s)`, with none running it says `orch: timed out; no workers running`. A worker's is just `orch: timed out` |
+| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes. On timeout (exit 4) a coordinator's message lists the running workers, `conch: timed out; still running: dsp_x (opencode, 3m12s), dsp_y (claude, 40s)`, with none running it says `conch: timed out; no workers running`. A worker's is just `conch: timed out` |
 | `skill get`, `skill install [--dry-run] [--force]`, `skill uninstall`, `skill status` | Skill distribution, see Skill distribution |
 | `gate-create --task --question [--options a,b]`, `gate-resolve --gate --choice`, `gate-list` | Without `--options` a gate is free-form and `--choice` takes any text. With options the choice must be one of them (exit 2) |
 
 ### Agents
 
 Built-in agent table maps a name to an argv template with a `{prompt_file}` placeholder. Override with
-`ORCH_AGENT_<NAME>` (a shell-split string). Initial entries: `claude`, `opencode`, `pi`, `codex`.
+`CONCH_AGENT_<NAME>` (a shell-split string). Initial entries: `claude`, `opencode`, `pi`, `codex`.
 Templates take two placeholders: `{prompt}`, the full prompt text as one argv element, and `{prompt_file}`, the
 path of the file the prompt is also written to for the record. Built-ins use `{prompt}` (`claude {prompt}`,
 `opencode --prompt {prompt}`, `pi {prompt}`, `codex {prompt}`), so the prompt is the agent's first message.
-The prompt contains a preamble (task id, dispatch id, the task title unless it is the whole spec, how to use `orch ask`, `orch check` before `orch done`,
-what `--report` is and the suggested `.orch/<dispatch_id>.md` path, to stop after `done`, the rule that a failing check is still reported, never claim success without evidence)
+The prompt contains a preamble (task id, dispatch id, the task title unless it is the whole spec, how to use `conch ask`, `conch check` before `conch done`,
+what `--report` is and the suggested `.conch/<dispatch_id>.md` path, to stop after `done`, the rule that a failing check is still reported, never claim success without evidence)
 and the task spec.
 
 ### Waking the coordinator
@@ -138,19 +138,19 @@ and the task spec.
 `send` to `dispatch:<id>` and `reply` store the message, then try to deliver it: if the dispatch is running
 and its driver status is `Idle`, `Done` or `Blocked`, the text is typed in and `delivered_at` is set. A short
 single line body goes inline (`Reply to your question: <body>` for a reply, `Note from <sender>: <body>`
-otherwise), anything else becomes `You have new orch messages. Run: orch check`. A `Working` worker keeps the
+otherwise), anything else becomes `You have new conch messages. Run: conch check`. A `Working` worker keeps the
 message pending (`delivered_at` NULL). The coordinator's `check --wait` retries whenever it sees such a worker
 turn `Idle`, `Done` or `Blocked`, so a note reaches a busy worker at its next turn end while a coordinator
-waits. The worker reading a message with `orch check` sets `read_at` and, if still empty, `delivered_at`.
+waits. The worker reading a message with `conch check` sets `read_at` and, if still empty, `delivered_at`.
 
 ### Delayed pane close
 
-When a dispatch settles (`orch done`, or an `Exited` escalation) `close_at = settled_at + delay`, with the
-delay from `ORCH_CLOSE_DELAY` seconds (default 120, 0 closes at once). `keep_open` dispatches never get a
+When a dispatch settles (`conch done`, or an `Exited` escalation) `close_at = settled_at + delay`, with the
+delay from `CONCH_CLOSE_DELAY` seconds (default 120, 0 closes at once). `keep_open` dispatches never get a
 `close_at`. Finished panes stay up for that long so the coordinator or the user can look or take over.
 Failed workers follow the same rule.
 
-- No daemon: settling spawns a detached `orch worker-reap --dispatch <id>` (own process group, no stdio, so
+- No daemon: settling spawns a detached `conch worker-reap --dispatch <id>` (own process group, no stdio, so
   closing the worker's own pane does not kill it). It sleeps until `close_at`, then closes the pane if still due.
 - Backstop: `check`, `worker-list`, `worker-show` and `run-show` close any pane whose `close_at` has passed.
 - Taking control cancels the close: before closing, the driver is asked `focused`. If a person is looking at the
@@ -158,17 +158,17 @@ Failed workers follow the same rule.
   the active window and the Rex app is attached to the session. The app attaches to every session, so a pane
   focused in a background session also counts.
 - `worker-keep-open` sets `keep_open` and clears `close_at` explicitly.
-- Worktrees and `orch/<dispatch>` branches are never removed by orch.
+- Worktrees and `conch/<dispatch>` branches are never removed by conch.
 
 ## Skill distribution
 
 Modeled on Orca: the skill file agents load is a stub, and the real guide ships inside the binary, so the
 guide always matches the installed commands and upgrading is `cargo install --force`.
 
-- `orch skill get [--json]` prints `guides/orch.md` (`include_str!`). The stub in `skills/orch/SKILL.md`
-  keeps the `name` and `description` frontmatter and tells the agent to run `"${ORCH_BIN:-orch}" skill get`.
-- `orch skill install` writes the stub to `$HOME/.agents/skills/orch/SKILL.md` (a real directory holding only
-  that file) and makes `$HOME/.claude/skills/orch` a relative symlink `../../.agents/skills/orch`.
+- `conch skill get [--json]` prints `guides/conch.md` (`include_str!`). The stub in `skills/conch/SKILL.md`
+  keeps the `name` and `description` frontmatter and tells the agent to run `"${CONCH_BIN:-conch}" skill get`.
+- `conch skill install` writes the stub to `$HOME/.agents/skills/conch/SKILL.md` (a real directory holding only
+  that file) and makes `$HOME/.claude/skills/conch` a relative symlink `../../.agents/skills/conch`.
 - Each target is classified before anything changes. Missing is created. A symlink (including the old style
   pointing into a repo checkout) is replaced. A directory holding only a SKILL.md whose SHA-256 is in
   `SHIPPED_DIGESTS` (`src/skill.rs`) is replaced, current or older. Anything else (edited SKILL.md, extra files,
@@ -177,10 +177,10 @@ guide always matches the installed commands and upgrading is `cargo install --fo
   forces a list update, and older digests stay so earlier installs keep upgrading cleanly.
 - `--dry-run` prints `would create|replace`, `up to date` or `refuse` per path and changes nothing. A repeat
   run reports `up to date` for each path.
-- `orch skill uninstall` removes the symlink only if it resolves to the canonical directory, and the canonical
-  directory only if it holds a shipped stub. `orch skill status` shows installed, outdated, modified, missing
+- `conch skill uninstall` removes the symlink only if it resolves to the canonical directory, and the canonical
+  directory only if it holds a shipped stub. `conch skill status` shows installed, outdated, modified, missing
   or old-style symlink for each path.
-- `make install` runs `cargo install --path . --locked` then `orch skill install`.
+- `make install` runs `cargo install --path . --locked` then `conch skill install`.
 
 ## Not in v1
 

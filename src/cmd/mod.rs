@@ -26,16 +26,16 @@ impl Ctx {
         Ok(self.store.resolve_run(self.run.as_deref())?)
     }
 
-    /// `ORCH_DISPATCH` when running as a worker.
+    /// `CONCH_DISPATCH` when running as a worker.
     fn my_dispatch() -> Option<String> {
-        std::env::var("ORCH_DISPATCH")
+        std::env::var("CONCH_DISPATCH")
             .ok()
             .filter(|s| !s.is_empty())
     }
 
     fn require_dispatch() -> anyhow::Result<String> {
         Self::my_dispatch().ok_or_else(|| {
-            CliError::Usage("this verb needs ORCH_DISPATCH (worker only)".into()).into()
+            CliError::Usage("this verb needs CONCH_DISPATCH (worker only)".into()).into()
         })
     }
 
@@ -45,7 +45,7 @@ impl Ctx {
     }
 
     fn current_driver_name() -> String {
-        std::env::var("ORCH_DRIVER").unwrap_or_else(|_| "rex".into())
+        std::env::var("CONCH_DRIVER").unwrap_or_else(|_| "rex".into())
     }
 }
 
@@ -57,9 +57,9 @@ fn db_path(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let p = match flag {
         Some(p) => p,
         None => match std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
-            Some(x) => PathBuf::from(x).join("orch/orch.db"),
+            Some(x) => PathBuf::from(x).join("conch/conch.db"),
             None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                .join(".local/state/orch/orch.db"),
+                .join(".local/state/conch/conch.db"),
         },
     };
     Ok(std::path::absolute(p)?)

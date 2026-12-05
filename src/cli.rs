@@ -4,16 +4,21 @@ use std::str::FromStr;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(name = "orch", version, about = "Orchestrate coding agents")]
+#[command(name = "conch", version, about = "Orchestrate coding agents")]
 pub struct Cli {
     /// Print JSON instead of human text
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
     /// SQLite database path
-    #[arg(long, global = true, env = "ORCH_DB", help_heading = "Global options")]
+    #[arg(long, global = true, env = "CONCH_DB", help_heading = "Global options")]
     pub db: Option<PathBuf>,
     /// Run id (default: the single active run)
-    #[arg(long, global = true, env = "ORCH_RUN", help_heading = "Global options")]
+    #[arg(
+        long,
+        global = true,
+        env = "CONCH_RUN",
+        help_heading = "Global options"
+    )]
     pub run: Option<String>,
     #[command(subcommand)]
     pub command: Command,
@@ -69,7 +74,7 @@ pub enum Command {
         /// Dispatch id
         #[arg(long)]
         dispatch: String,
-        /// Print the exact prompt text orch sent to the worker instead
+        /// Print the exact prompt text conch sent to the worker instead
         #[arg(long)]
         prompt: bool,
     },
@@ -180,7 +185,7 @@ pub enum Command {
     },
     /// List the run's gates
     GateList,
-    /// Print or install the orch agent skill
+    /// Print or install the conch agent skill
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
@@ -241,7 +246,7 @@ pub struct WorkerStart {
     /// Title for the task created from --spec or --spec-file (default: the spec's first line, cut at 80 characters)
     #[arg(long, conflicts_with = "task")]
     pub title: Option<String>,
-    /// Agent to run: claude, opencode, pi or codex, or any name defined by ORCH_AGENT_<NAME>
+    /// Agent to run: claude, opencode, pi or codex, or any name defined by CONCH_AGENT_<NAME>
     #[arg(long)]
     pub agent: String,
     /// Where the worker runs: `new` (a fresh git worktree, the default; falls back to your cwd outside git), `current` (your cwd) or `dispatch:<id>` (that worker's worktree)

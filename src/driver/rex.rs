@@ -1,7 +1,7 @@
 //! Rex driver: shells out to the `rex` CLI. See docs/rex-driver-notes.md.
 //!
 //! Handle format is `rex:<block_id>`. Rex resolves a block id only inside a session, so every call
-//! passes `-s <session>`. shortcut: one session per process (`ORCH_REX_SESSION`, else the session of
+//! passes `-s <session>`. shortcut: one session per process (`CONCH_REX_SESSION`, else the session of
 //! `$REX_BLOCK`), so handles spawned under one session are unreachable from another, add the session to
 //! the handle if cross-session coordination is needed.
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ fn failed(e: impl std::fmt::Display) -> DriverError {
 }
 
 fn session() -> Result<String, DriverError> {
-    for var in ["ORCH_REX_SESSION", "REX_BLOCK"] {
+    for var in ["CONCH_REX_SESSION", "REX_BLOCK"] {
         if let Ok(v) = std::env::var(var)
             && !v.is_empty()
         {
@@ -35,7 +35,7 @@ fn session() -> Result<String, DriverError> {
         }
     }
     Err(failed(
-        "set ORCH_REX_SESSION, or run inside a Rex block (REX_BLOCK)",
+        "set CONCH_REX_SESSION, or run inside a Rex block (REX_BLOCK)",
     ))
 }
 
@@ -128,7 +128,7 @@ fn is_focused(inspect: &Value, block: &str) -> bool {
 }
 
 /// `rex events` ignores a closed stdout until its next event, so a plain child would be orphaned when
-/// `orch` exits. This wrapper runs it next to a `cat` on our stdin pipe and kills it when that pipe closes.
+/// `conch` exits. This wrapper runs it next to a `cat` on our stdin pipe and kills it when that pipe closes.
 const EVENTS_SH: &str = r#"rex events -s "$1" --json & p=$!; exec 3<&0; (cat <&3 >/dev/null; kill $p) >/dev/null 2>&1 & wait $p"#;
 
 /// Closing the stdin pipe makes the wrapper kill `rex events`.

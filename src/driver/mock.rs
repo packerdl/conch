@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{Driver, Handle, SpawnSpec, WorkerStatus};
 use crate::error::DriverError;
 
-/// File-backed mock so separate `orch` processes (and tests) share state via `$ORCH_MOCK_DIR/state.json`.
+/// File-backed mock so separate `conch` processes (and tests) share state via `$CONCH_MOCK_DIR/state.json`.
 /// Tests script behavior by editing `statuses`.
 /// shortcut: read-modify-write without a file lock, fine for sequential test steps, add flock if tests go parallel.
 pub struct MockDriver {
@@ -66,9 +66,9 @@ impl MockDriver {
     }
 
     pub fn from_env() -> Result<Self, DriverError> {
-        std::env::var("ORCH_MOCK_DIR")
+        std::env::var("CONCH_MOCK_DIR")
             .map(Self::new)
-            .map_err(|_| failed("ORCH_MOCK_DIR is not set"))
+            .map_err(|_| failed("CONCH_MOCK_DIR is not set"))
     }
 
     fn known(state: &MockState, h: &Handle) -> Result<(), DriverError> {

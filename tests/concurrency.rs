@@ -1,18 +1,18 @@
 use std::process::{Command, Stdio};
 
-use agent_orchestration::store::Store;
+use conch::store::Store;
 
 #[test]
 fn eight_concurrent_sends_all_land() {
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("orch.db");
-    let orch = env!("CARGO_BIN_EXE_orch");
+    let db = dir.path().join("conch.db");
+    let conch = env!("CARGO_BIN_EXE_conch");
     let base = |args: &[&str]| {
-        let mut c = Command::new(orch);
+        let mut c = Command::new(conch);
         c.args(args)
-            .env("ORCH_DB", &db)
-            .env_remove("ORCH_RUN")
-            .env_remove("ORCH_DISPATCH");
+            .env("CONCH_DB", &db)
+            .env_remove("CONCH_RUN")
+            .env_remove("CONCH_DISPATCH");
         c
     };
     let out = base(&["run-create", "--objective", "x", "--json"])

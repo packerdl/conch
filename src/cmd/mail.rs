@@ -106,7 +106,7 @@ fn deliver_to(ctx: &mut Ctx, m: Message) -> Message {
         && let Err(e) = delivery::deliver(&mut ctx.store, id)
     {
         eprintln!(
-            "orch: message stored, could not deliver to {}: {e:#}",
+            "conch: message stored, could not deliver to {}: {e:#}",
             m.to_addr
         );
     }

@@ -29,7 +29,7 @@ pub trait Driver {
     ) -> Result<(), DriverError>;
 }
 
-/// Builds a driver by name (`ORCH_DRIVER` or a dispatch's stored `driver` column).
+/// Builds a driver by name (`CONCH_DRIVER` or a dispatch's stored `driver` column).
 pub fn select(name: &str) -> Result<Box<dyn Driver>, DriverError> {
     match name {
         "rex" => Ok(Box::new(rex::RexDriver)),

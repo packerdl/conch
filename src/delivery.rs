@@ -4,7 +4,7 @@ use crate::error::pane_gone;
 use crate::model::Message;
 use crate::store::Store;
 
-/// Inline text for one short single-line message, else a pointer to `orch check`.
+/// Inline text for one short single-line message, else a pointer to `conch check`.
 fn text(pending: &[Message]) -> String {
     match pending {
         [m] if m.body.len() < 1024 && !m.body.contains('\n') => {
@@ -19,7 +19,7 @@ fn text(pending: &[Message]) -> String {
                 format!("Note from {from}: {}", m.body)
             }
         }
-        _ => "You have new orch messages. Run: orch check".to_string(),
+        _ => "You have new conch messages. Run: conch check".to_string(),
     }
 }
 

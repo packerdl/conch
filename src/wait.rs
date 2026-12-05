@@ -37,7 +37,7 @@ impl Wait<'_> {
         if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } = status
             && let Err(e) = delivery::deliver(store, id)
         {
-            eprintln!("orch: could not deliver messages to {id}: {e:#}");
+            eprintln!("conch: could not deliver messages to {id}: {e:#}");
         }
         Ok(())
     }
@@ -89,7 +89,7 @@ impl Wait<'_> {
                 thread::spawn(move || {
                     let res = driver::select(&name).and_then(|d| d.events(&handles, tx));
                     if let Err(e) = res {
-                        eprintln!("orch: driver events: {e}");
+                        eprintln!("conch: driver events: {e}");
                     }
                 });
                 rx = Some(r);

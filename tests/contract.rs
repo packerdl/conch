@@ -2,16 +2,16 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use agent_orchestration::driver::mock::MockDriver;
-use agent_orchestration::driver::rex::RexDriver;
-use agent_orchestration::driver::{Driver, Handle, SpawnSpec, WorkerStatus};
+use conch::driver::mock::MockDriver;
+use conch::driver::rex::RexDriver;
+use conch::driver::{Driver, Handle, SpawnSpec, WorkerStatus};
 
 /// Behavior every driver must provide.
 fn contract<D: Driver>(d: &D) {
     let spec = SpawnSpec {
         argv: vec!["sh".into(), "-c".into(), "cat".into()],
         cwd: std::env::temp_dir(),
-        env: vec![("ORCH_TEST".into(), "1".into())],
+        env: vec![("CONCH_TEST".into(), "1".into())],
         label: "contract".into(),
     };
     let h = d.spawn(&spec).unwrap();
@@ -48,13 +48,13 @@ printf '\033]7501;state=done\033\\'; sleep 1
 exit 3"#;
 
 #[test]
-#[ignore = "needs a live Rex, run with ORCH_TEST_REX=1 cargo test -- --ignored"]
+#[ignore = "needs a live Rex, run with CONCH_TEST_REX=1 cargo test -- --ignored"]
 fn rex_satisfies_contract() {
-    if std::env::var("ORCH_TEST_REX").is_err() {
-        eprintln!("ORCH_TEST_REX is not set, skipping");
+    if std::env::var("CONCH_TEST_REX").is_err() {
+        eprintln!("CONCH_TEST_REX is not set, skipping");
         return;
     }
-    let name = format!("orch-test-{}", std::process::id());
+    let name = format!("conch-test-{}", std::process::id());
     let out = Command::new("rex")
         .args(["new", &name, "--json"])
         .output()
@@ -63,7 +63,7 @@ fn rex_satisfies_contract() {
     let _session = Session(name.clone());
     // Safe: this test is the only one in the binary that reads these variables, and it is #[ignore]d.
     unsafe {
-        std::env::set_var("ORCH_REX_SESSION", &name);
+        std::env::set_var("CONCH_REX_SESSION", &name);
         std::env::remove_var("REX_BLOCK");
     }
 
@@ -115,7 +115,7 @@ fn rex_satisfies_contract() {
 
 /// A block spawned with `--focus=false` is not focused until someone focuses it.
 fn focused_follows_rex_focus() {
-    let session = std::env::var("ORCH_REX_SESSION").unwrap();
+    let session = std::env::var("CONCH_REX_SESSION").unwrap();
     let h = RexDriver
         .spawn(&SpawnSpec {
             argv: vec!["sleep".into(), "30".into()],
@@ -135,27 +135,27 @@ fn focused_follows_rex_focus() {
     RexDriver.stop(&h).unwrap();
 }
 
-/// A worker pane runs `orch done` with a 2 s close delay. The detached reaper must close that pane
+/// A worker pane runs `conch done` with a 2 s close delay. The detached reaper must close that pane
 /// later and still record `closed_at`, although the process that started it died with the pane.
-/// Reads the session from `ORCH_REX_SESSION`, set by the caller. Polls the driver and the store
-/// directly, because every `orch` read verb would close the overdue pane itself.
+/// Reads the session from `CONCH_REX_SESSION`, set by the caller. Polls the driver and the store
+/// directly, because every `conch` read verb would close the overdue pane itself.
 fn detached_reaper_closes_a_real_pane() {
-    let bin = env!("CARGO_BIN_EXE_orch");
+    let bin = env!("CARGO_BIN_EXE_conch");
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("orch.db");
-    let orch = |args: &[&str], run: Option<&str>| -> serde_json::Value {
+    let db = dir.path().join("conch.db");
+    let conch = |args: &[&str], run: Option<&str>| -> serde_json::Value {
         let mut c = Command::new(bin);
         c.args(args)
             .arg("--json")
             .current_dir(std::env::temp_dir())
-            .env("ORCH_DB", &db)
-            .env("ORCH_DRIVER", "rex")
+            .env("CONCH_DB", &db)
+            .env("CONCH_DRIVER", "rex")
             .env(
-                "ORCH_AGENT_REAPER",
-                format!("sh -c 'ORCH_CLOSE_DELAY=2 {bin} done --outcome succeeded --summary ok; sleep 60'"),
+                "CONCH_AGENT_REAPER",
+                format!("sh -c 'CONCH_CLOSE_DELAY=2 {bin} done --outcome succeeded --summary ok; sleep 60'"),
             );
         if let Some(r) = run {
-            c.env("ORCH_RUN", r);
+            c.env("CONCH_RUN", r);
         }
         let out = c.output().unwrap();
         assert!(
@@ -165,9 +165,9 @@ fn detached_reaper_closes_a_real_pane() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let run = orch(&["run-create", "--objective", "reaper"], None);
+    let run = conch(&["run-create", "--objective", "reaper"], None);
     let run = run["id"].as_str().unwrap();
-    let d = orch(
+    let d = conch(
         &[
             "worker-start",
             "--spec",
@@ -184,7 +184,7 @@ fn detached_reaper_closes_a_real_pane() {
         Handle(d["handle"].as_str().unwrap().into()),
     );
 
-    let store = agent_orchestration::store::Store::open(&db).unwrap();
+    let store = conch::store::Store::open(&db).unwrap();
     let wait_for = |what: &str, f: &dyn Fn() -> bool| {
         for _ in 0..100 {
             if f() {
@@ -194,7 +194,7 @@ fn detached_reaper_closes_a_real_pane() {
         }
         panic!("timed out waiting for {what}");
     };
-    wait_for("orch done", &|| {
+    wait_for("conch done", &|| {
         store.get_dispatch(id).unwrap().status == "succeeded"
     });
     let settled = store.get_dispatch(id).unwrap();

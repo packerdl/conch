@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use agent_orchestration::driver::WorkerStatus;
-use agent_orchestration::driver::mock::MockState;
 use assert_cmd::cargo::cargo_bin_cmd;
+use conch::driver::WorkerStatus;
+use conch::driver::mock::MockState;
 use serde_json::Value;
 
 struct Env {
@@ -23,18 +23,18 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> assert_cmd::Command {
-        let mut c = cargo_bin_cmd!("orch");
+        let mut c = cargo_bin_cmd!("conch");
         c.args(args)
             .current_dir(self.dir.path())
-            .env("ORCH_DB", self.dir.path().join("orch.db"))
-            .env("ORCH_MOCK_DIR", self.mock_dir())
-            .env("ORCH_DRIVER", "mock")
-            .env("ORCH_CLOSE_DELAY", "3600")
-            .env_remove("ORCH_RUN")
-            .env_remove("ORCH_DISPATCH")
-            .env_remove("ORCH_TASK");
+            .env("CONCH_DB", self.dir.path().join("conch.db"))
+            .env("CONCH_MOCK_DIR", self.mock_dir())
+            .env("CONCH_DRIVER", "mock")
+            .env("CONCH_CLOSE_DELAY", "3600")
+            .env_remove("CONCH_RUN")
+            .env_remove("CONCH_DISPATCH")
+            .env_remove("CONCH_TASK");
         if let Some(r) = &self.run {
-            c.env("ORCH_RUN", r);
+            c.env("CONCH_RUN", r);
         }
         c
     }
@@ -59,8 +59,8 @@ impl Env {
         full.push("--json");
         let out = self
             .cmd(&full)
-            .env("ORCH_DISPATCH", dispatch)
-            .env("ORCH_TASK", task)
+            .env("CONCH_DISPATCH", dispatch)
+            .env("CONCH_TASK", task)
             .assert()
             .success()
             .get_output()
@@ -101,12 +101,12 @@ impl Env {
         self.worker_json(&s(d, "id"), &s(d, "task_id"), &args);
     }
 
-    /// Worker `done` with a given `ORCH_CLOSE_DELAY` (seconds).
+    /// Worker `done` with a given `CONCH_CLOSE_DELAY` (seconds).
     fn done_delay(&self, d: &Value, delay: &str) {
         self.cmd(&["done", "--outcome", "succeeded", "--json"])
-            .env("ORCH_DISPATCH", s(d, "id"))
-            .env("ORCH_TASK", s(d, "task_id"))
-            .env("ORCH_CLOSE_DELAY", delay)
+            .env("CONCH_DISPATCH", s(d, "id"))
+            .env("CONCH_TASK", s(d, "task_id"))
+            .env("CONCH_CLOSE_DELAY", delay)
             .assert()
             .success();
     }
@@ -188,7 +188,7 @@ fn full_flow() {
         .assert()
         .code(5);
 
-    // worker-start records a dispatch and the mock sees a spawn with ORCH_* env
+    // worker-start records a dispatch and the mock sees a spawn with CONCH_* env
     let started = env.json(&[
         "worker-start",
         "--task",
@@ -207,9 +207,9 @@ fn full_flow() {
     let spawn = &st.spawned[0].spec;
     assert_eq!(spawn.argv[0], "claude");
     for (k, v) in [
-        ("ORCH_RUN", env.run.clone().unwrap()),
-        ("ORCH_DISPATCH", dsp.clone()),
-        ("ORCH_TASK", a.clone()),
+        ("CONCH_RUN", env.run.clone().unwrap()),
+        ("CONCH_DISPATCH", dsp.clone()),
+        ("CONCH_TASK", a.clone()),
     ] {
         assert!(spawn.env.contains(&(k.to_string(), v)), "missing {k}");
     }
@@ -217,11 +217,11 @@ fn full_flow() {
         spawn
             .env
             .iter()
-            .any(|(k, v)| k == "ORCH_DB" && Path::new(v).is_absolute())
+            .any(|(k, v)| k == "CONCH_DB" && Path::new(v).is_absolute())
     );
-    assert!(spawn.env.iter().any(|(k, v)| k == "ORCH_BIN"
+    assert!(spawn.env.iter().any(|(k, v)| k == "CONCH_BIN"
         && Path::new(v).is_absolute()
-        && Path::new(v).file_name().is_some_and(|n| n == "orch")));
+        && Path::new(v).file_name().is_some_and(|n| n == "conch")));
     assert!(env.ready().is_empty());
 
     // worker asks, coordinator checks
@@ -372,8 +372,7 @@ fn overdue_panes_are_reaped_by_later_verbs() {
     let run = env.run();
     let a = env.start(&[]);
     // Settle straight through the store, as if the detached reaper had died.
-    let mut store =
-        agent_orchestration::store::Store::open(&env.dir.path().join("orch.db")).unwrap();
+    let mut store = conch::store::Store::open(&env.dir.path().join("conch.db")).unwrap();
     store
         .settle_dispatch(&s(&a, "id"), "succeeded", "ok", None, None, 1000)
         .unwrap();
@@ -441,11 +440,11 @@ fn exited_worker_escalates_in_plain_words_and_schedules_close() {
         .map(|m| s(m, "body"))
         .collect();
     let keep = |id: &str| {
-        format!("pane closes in 3600s; keep it with: orch worker-keep-open --dispatch {id}")
+        format!("pane closes in 3600s; keep it with: conch worker-keep-open --dispatch {id}")
     };
     assert!(
         bodies.contains(&format!(
-            "dispatch {} exited with code 3 without running orch done\n{}",
+            "dispatch {} exited with code 3 without running conch done\n{}",
             s(&a, "id"),
             keep(&s(&a, "id"))
         )),
@@ -453,7 +452,7 @@ fn exited_worker_escalates_in_plain_words_and_schedules_close() {
     );
     assert!(
         bodies.contains(&format!(
-            "dispatch {} exited without running orch done\n{}",
+            "dispatch {} exited without running conch done\n{}",
             s(&b, "id"),
             keep(&s(&b, "id"))
         )),
@@ -470,7 +469,7 @@ fn exited_worker_with_zero_delay_is_closed_by_check() {
     let a = env.start(&[]);
     env.set_status(&a, WorkerStatus::Exited { code: Some(1) });
     env.cmd(&["check", "--wait", "--timeout", "5"])
-        .env("ORCH_CLOSE_DELAY", "0")
+        .env("CONCH_CLOSE_DELAY", "0")
         .assert()
         .success();
     assert!(env.show(&a)["closed_at"].is_i64());
@@ -500,12 +499,12 @@ fn send_to_idle_worker_types_it_in_and_busy_worker_gets_it_when_idle() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].text, "Note from coordinator: use python 3");
 
-    // A long body is replaced by a pointer to `orch check`.
+    // A long body is replaced by a pointer to `conch check`.
     let long = "x".repeat(2000);
     env.json(&["send", "--to", &to, "--type", "note", "--body", &long]);
     assert_eq!(
         env.mock().sent[1].text,
-        "You have new orch messages. Run: orch check"
+        "You have new conch messages. Run: conch check"
     );
 
     // A working worker keeps it pending.
@@ -632,7 +631,7 @@ fn spawned_argv_carries_the_full_prompt() {
     assert_eq!(argv.len(), 2);
     assert!(argv[1].contains(spec), "{}", argv[1]);
     assert!(argv[1].contains(&format!("Dispatch id: {}", s(&a, "id"))));
-    assert!(argv[1].contains("\"${ORCH_BIN:-orch}\" done"));
+    assert!(argv[1].contains("\"${CONCH_BIN:-conch}\" done"));
     // The prompt file is still written for the record.
     let file = env
         .dir
@@ -652,7 +651,7 @@ fn spawned_argv_carries_the_full_prompt() {
             "--json",
         ])
         .env(
-            "ORCH_AGENT_MINE",
+            "CONCH_AGENT_MINE",
             "mybin --msg {prompt} --file {prompt_file}",
         )
         .assert()
@@ -942,7 +941,7 @@ fn worker_read_strips_chrome_unless_raw() {
     let a = env.start(&[]);
     let mut st = env.mock();
     let raw = "hello   \n\n\n┃  \n▀▀▀▀▀▀\n\nworld\t \n";
-    st.sent.push(agent_orchestration::driver::mock::Sent {
+    st.sent.push(conch::driver::mock::Sent {
         handle: s(&a, "handle"),
         text: raw.into(),
     });
@@ -960,7 +959,7 @@ fn worker_read_strips_chrome_unless_raw() {
 
 #[test]
 fn help_describes_every_subcommand_and_flag() {
-    let out = cargo_bin_cmd!("orch")
+    let out = cargo_bin_cmd!("conch")
         .arg("--help")
         .assert()
         .success()
@@ -978,7 +977,7 @@ fn help_describes_every_subcommand_and_flag() {
         .collect();
     assert!(names.len() >= 20, "{names:?}");
     for n in names {
-        let out = cargo_bin_cmd!("orch")
+        let out = cargo_bin_cmd!("conch")
             .args([&n, "-h"])
             .assert()
             .success()
@@ -998,7 +997,7 @@ fn help_describes_every_subcommand_and_flag() {
 
 #[test]
 fn subcommand_help_lists_command_options_before_global_ones() {
-    let out = cargo_bin_cmd!("orch")
+    let out = cargo_bin_cmd!("conch")
         .args(["worker-start", "-h"])
         .assert()
         .success()
@@ -1032,7 +1031,7 @@ fn worker_read_on_a_closed_pane_says_so() {
     env.done_delay(&a, "0");
     env.wait_for(&a, "pane close", |v| v["closed_at"].is_i64());
     forget_pane(&env, &b);
-    for (d, closed_by_orch) in [(&a, true), (&b, false)] {
+    for (d, closed_by_conch) in [(&a, true), (&b, false)] {
         let id = s(d, "id");
         let out = env
             .cmd(&["worker-read", "--dispatch", &id])
@@ -1043,15 +1042,15 @@ fn worker_read_on_a_closed_pane_says_so() {
         let err = String::from_utf8(out.stderr).unwrap();
         assert_eq!(
             err.trim(),
-            format!("orch: {id} pane closed"),
-            "{closed_by_orch}"
+            format!("conch: {id} pane closed"),
+            "{closed_by_conch}"
         );
     }
     // An open pane still reads.
     env.cmd(&["worker-read", "--dispatch", &s(&c, "id")])
         .assert()
         .success();
-    // Stop and keep-open on an orch-closed pane stay plain conflicts.
+    // Stop and keep-open on an conch-closed pane stay plain conflicts.
     for verb in ["worker-stop", "worker-keep-open"] {
         let err = env
             .cmd(&[verb, "--dispatch", &s(&a, "id")])
@@ -1108,7 +1107,7 @@ fn settle_messages_end_with_the_pane_fate() {
     };
     assert!(
         body_of(&a).ends_with(&format!(
-            "\npane closes in 120s; keep it with: orch worker-keep-open --dispatch {}",
+            "\npane closes in 120s; keep it with: conch worker-keep-open --dispatch {}",
             s(&a, "id")
         )),
         "{}",
@@ -1254,16 +1253,19 @@ fn check_wait_timeout_lists_what_is_still_running() {
         .code(4);
     let err = String::from_utf8(out.get_output().stderr.clone()).unwrap();
     let want = |d: &Value| format!("{} (claude, ", s(d, "id"));
-    assert!(err.starts_with("orch: timed out; still running: "), "{err}");
+    assert!(
+        err.starts_with("conch: timed out; still running: "),
+        "{err}"
+    );
     assert!(err.contains(&want(&a)) && err.contains(&want(&b)), "{err}");
 
     // A worker only learns that it timed out.
     let out = env
         .cmd(&["check", "--wait", "--timeout", "1"])
-        .env("ORCH_DISPATCH", s(&a, "id"))
+        .env("CONCH_DISPATCH", s(&a, "id"))
         .assert()
         .code(4);
-    assert_eq!(out.get_output().stderr, b"orch: timed out\n");
+    assert_eq!(out.get_output().stderr, b"conch: timed out\n");
 
     // Nothing running, and it says so.
     env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
@@ -1274,7 +1276,7 @@ fn check_wait_timeout_lists_what_is_still_running() {
         .code(4);
     assert_eq!(
         out.get_output().stderr,
-        b"orch: timed out; no workers running\n"
+        b"conch: timed out; no workers running\n"
     );
 }
 
@@ -1285,7 +1287,10 @@ fn run_create_prints_an_export_hint_but_json_is_unchanged() {
     let mut lines = human.lines();
     let id = lines.next().unwrap();
     assert!(id.starts_with("run_"), "{human}");
-    assert_eq!(lines.next(), Some(format!("export ORCH_RUN={id}").as_str()));
+    assert_eq!(
+        lines.next(),
+        Some(format!("export CONCH_RUN={id}").as_str())
+    );
     assert_eq!(lines.next(), None);
     let v = env.json(&["run-create", "--objective", "o"]);
     assert!(v["id"].as_str().unwrap().starts_with("run_") && v.get("export").is_none());
@@ -1313,8 +1318,8 @@ impl Env {
     /// A worker call for `d` that may fail.
     fn as_worker(&self, d: &Value, args: &[&str]) -> assert_cmd::assert::Assert {
         self.cmd(args)
-            .env("ORCH_DISPATCH", s(d, "id"))
-            .env("ORCH_TASK", s(d, "task_id"))
+            .env("CONCH_DISPATCH", s(d, "id"))
+            .env("CONCH_TASK", s(d, "task_id"))
             .assert()
     }
 }
@@ -1402,7 +1407,7 @@ fn workers_default_to_a_per_dispatch_report_and_reports_cannot_collide() {
     let b = env.start(&[]);
     let prompt = env.text(&["worker-show", "--dispatch", &s(&a, "id"), "--prompt"]);
     assert!(
-        prompt.contains(&format!(".orch/{}.md", s(&a, "id"))),
+        prompt.contains(&format!(".conch/{}.md", s(&a, "id"))),
         "{prompt}"
     );
     assert!(
@@ -1425,7 +1430,7 @@ fn workers_default_to_a_per_dispatch_report_and_reports_cannot_collide() {
     );
     assert!(e.contains("report path") && e.contains(&s(&a, "id")), "{e}");
     assert_eq!(s(&env.show(&b), "status"), "running");
-    env.done(&b, &["--report", ".orch/b.md"]);
+    env.done(&b, &["--report", ".conch/b.md"]);
     assert_eq!(s(&env.show(&b), "status"), "succeeded");
 }
 
@@ -1571,7 +1576,7 @@ fn small_output_and_help_gaps() {
 
     let help = |v: &str| {
         String::from_utf8(
-            cargo_bin_cmd!("orch")
+            cargo_bin_cmd!("conch")
                 .args([v, "-h"])
                 .assert()
                 .success()
@@ -1581,6 +1586,6 @@ fn small_output_and_help_gaps() {
         )
         .unwrap()
     };
-    assert!(help("worker-start").contains("ORCH_AGENT_<NAME>"));
+    assert!(help("worker-start").contains("CONCH_AGENT_<NAME>"));
     assert!(help("gate-create").contains("optional"));
 }

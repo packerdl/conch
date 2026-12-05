@@ -44,7 +44,7 @@ fn shell_split(s: &str) -> Vec<String> {
 }
 
 pub fn argv_for(agent: &str, prompt_file: &Path, prompt: &str) -> Result<Vec<String>, CliError> {
-    let var = format!("ORCH_AGENT_{}", agent.to_uppercase().replace('-', "_"));
+    let var = format!("CONCH_AGENT_{}", agent.to_uppercase().replace('-', "_"));
     let template: Vec<String> = match std::env::var(&var) {
         Ok(v) if !v.trim().is_empty() => shell_split(&v),
         _ => builtin(agent)

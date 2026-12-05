@@ -42,7 +42,7 @@ fn pane_note(id: &str, keep_open: bool, close_delay_ms: i64) -> String {
         "pane closes now".into()
     } else {
         format!(
-            "pane closes in {}s; keep it with: orch worker-keep-open --dispatch {id}",
+            "pane closes in {}s; keep it with: conch worker-keep-open --dispatch {id}",
             (close_delay_ms + 999) / 1000
         )
     }
@@ -242,7 +242,7 @@ impl Store {
                     .optional()?;
                 if let Some(other) = other {
                     return Err(StoreError::Conflict(format!(
-                        "report path {p} is already the report of dispatch {other}, write yours elsewhere (default: .orch/{id}.md)"
+                        "report path {p} is already the report of dispatch {other}, write yours elsewhere (default: .conch/{id}.md)"
                     )));
                 }
             }
@@ -375,7 +375,7 @@ impl Store {
                 WorkerStatus::Done => (
                     "status",
                     "worker turn ended".to_string(),
-                    format!("dispatch {id} finished a turn without running orch done"),
+                    format!("dispatch {id} finished a turn without running conch done"),
                 ),
                 WorkerStatus::Exited { .. } => {
                     // Settle here so later events for this dispatch are ignored.
@@ -394,7 +394,7 @@ impl Store {
                         "escalation",
                         "worker exited without reporting".to_string(),
                         format!(
-                            "dispatch {id} {status} without running orch done\n{}",
+                            "dispatch {id} {status} without running conch done\n{}",
                             pane_note(id, keep_open, close_delay_ms)
                         ),
                     )

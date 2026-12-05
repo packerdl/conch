@@ -2,11 +2,11 @@
 
 install:
 	cargo install --path . --locked
-	orch skill install
+	conch skill install
 
 uninstall:
-	orch skill uninstall
-	cargo uninstall agent-orchestration
+	conch skill uninstall
+	cargo uninstall conch
 
 check:
 	cargo fmt --check

@@ -1,5 +1,5 @@
 //! Skill distribution: the guide and a stub SKILL.md are embedded in the binary, `skill install` puts
-//! the stub in `~/.agents/skills/orch` and links `~/.claude/skills/orch` to it.
+//! the stub in `~/.agents/skills/conch` and links `~/.claude/skills/conch` to it.
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -13,15 +13,17 @@ use crate::cli::SkillCmd;
 use crate::error::CliError;
 use crate::output::{emit, table};
 
-pub const GUIDE: &str = include_str!("../guides/orch.md");
-pub const STUB: &str = include_str!("../skills/orch/SKILL.md");
+pub const GUIDE: &str = include_str!("../guides/conch.md");
+pub const STUB: &str = include_str!("../skills/conch/SKILL.md");
 
 /// SHA-256 of every stub this project has shipped, newest last. Append when the stub changes.
-const SHIPPED_DIGESTS: &[&str] =
-    &["23f60286478cfa4263cbb68290dae523910aa7e135b60b2e084ca154e8d594b1"];
+const SHIPPED_DIGESTS: &[&str] = &[
+    "23f60286478cfa4263cbb68290dae523910aa7e135b60b2e084ca154e8d594b1",
+    "490cc744ecba28ea32fc848f0bdb625a48481c63c7e5bd5fe824cfe9fdd2571b",
+];
 
 /// Relative to `~/.claude/skills`, so the link survives moving `$HOME`.
-const LINK_TARGET: &str = "../../.agents/skills/orch";
+const LINK_TARGET: &str = "../../.agents/skills/conch";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
@@ -113,8 +115,8 @@ fn paths() -> anyhow::Result<Paths> {
             .context("HOME is not set")?,
     );
     Ok(Paths {
-        canonical: home.join(".agents/skills/orch"),
-        link: home.join(".claude/skills/orch"),
+        canonical: home.join(".agents/skills/conch"),
+        link: home.join(".claude/skills/conch"),
     })
 }
 
@@ -256,7 +258,7 @@ fn uninstall(json: bool) -> anyhow::Result<()> {
                 remove(path)?;
                 ("removed", "")
             }
-            _ => ("skip", "not created by orch"),
+            _ => ("skip", "not created by conch"),
         };
         out.push(Entry {
             path: shown,
@@ -307,7 +309,7 @@ mod tests {
     fn current_stub_digest_is_in_the_shipped_list() {
         assert!(
             SHIPPED_DIGESTS.contains(&digest(STUB.as_bytes()).as_str()),
-            "skills/orch/SKILL.md changed: append its sha256 to SHIPPED_DIGESTS"
+            "skills/conch/SKILL.md changed: append its sha256 to SHIPPED_DIGESTS"
         );
     }
 }

@@ -12,9 +12,9 @@ use crate::store::{Store, now_ms};
 
 const DEFAULT_DELAY_SECS: i64 = 120;
 
-/// `ORCH_CLOSE_DELAY` seconds, default 120. 0 closes as soon as the dispatch settles.
+/// `CONCH_CLOSE_DELAY` seconds, default 120. 0 closes as soon as the dispatch settles.
 pub fn delay_ms() -> i64 {
-    let secs = std::env::var("ORCH_CLOSE_DELAY")
+    let secs = std::env::var("CONCH_CLOSE_DELAY")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|s| *s >= 0)
@@ -22,7 +22,7 @@ pub fn delay_ms() -> i64 {
     secs * 1000
 }
 
-/// A pane counts as closed once orch closed it, or when no pane was ever spawned.
+/// A pane counts as closed once conch closed it, or when no pane was ever spawned.
 pub fn is_closed(d: &Dispatch) -> bool {
     d.closed_at.is_some() || d.handle.is_none()
 }
@@ -75,17 +75,17 @@ fn reap_one(store: &mut Store, d: &Dispatch) -> anyhow::Result<()> {
 pub fn reap_due(store: &mut Store, run_id: &str) {
     let due = match store.due_closes(run_id, now_ms()) {
         Ok(d) => d,
-        Err(e) => return eprintln!("orch: could not look for panes to close: {e}"),
+        Err(e) => return eprintln!("conch: could not look for panes to close: {e}"),
     };
     for d in due {
         if let Err(e) = reap_one(store, &d) {
-            eprintln!("orch: could not close pane of {}: {e:#}", d.id);
+            eprintln!("conch: could not close pane of {}: {e:#}", d.id);
         }
     }
 }
 
 /// Called right after a dispatch settled. `from_worker` is true when the settling process runs inside
-/// the pane (`orch done`), which must not close its own pane, so it always hands over to a reaper.
+/// the pane (`conch done`), which must not close its own pane, so it always hands over to a reaper.
 pub fn schedule(store: &mut Store, db: &Path, id: &str, from_worker: bool) {
     let result = store
         .get_dispatch(id)
@@ -101,16 +101,16 @@ pub fn schedule(store: &mut Store, db: &Path, id: &str, from_worker: bool) {
             }
         });
     if let Err(e) = result {
-        eprintln!("orch: could not schedule closing the pane of {id}: {e:#}");
+        eprintln!("conch: could not schedule closing the pane of {id}: {e:#}");
     }
 }
 
-/// Starts `orch worker-reap` in its own process group with no stdio, so it outlives this process and
+/// Starts `conch worker-reap` in its own process group with no stdio, so it outlives this process and
 /// the pane (and its process group) this process may be running in.
 fn spawn_reaper(db: &Path, id: &str) -> anyhow::Result<()> {
     Command::new(std::env::current_exe()?)
         .args(["worker-reap", "--dispatch", id])
-        .env("ORCH_DB", db)
+        .env("CONCH_DB", db)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

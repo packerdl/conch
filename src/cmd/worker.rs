@@ -100,7 +100,7 @@ fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `<repo_parent>/<repo_name>-worktrees/<dispatch_id>` on a new branch `orch/<dispatch_id>`.
+/// `<repo_parent>/<repo_name>-worktrees/<dispatch_id>` on a new branch `conch/<dispatch_id>`.
 fn new_worktree(dispatch_id: &str, base: Option<&str>) -> anyhow::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let top = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?);
@@ -111,7 +111,7 @@ fn new_worktree(dispatch_id: &str, base: Option<&str>) -> anyhow::Result<PathBuf
         .to_string();
     let parent = top.parent().context("repo has no parent directory")?;
     let path = parent.join(format!("{name}-worktrees")).join(dispatch_id);
-    let branch = format!("orch/{dispatch_id}");
+    let branch = format!("conch/{dispatch_id}");
     let path_s = path.to_string_lossy();
     let mut args = vec!["worktree", "add", "-b", &branch, &path_s];
     args.extend(base);
@@ -130,11 +130,11 @@ fn prompt(task: &Task, dispatch_id: &str) -> String {
         "You are a worker agent started by an orchestrator.\n\n\
          Task id: {task_id}\nDispatch id: {dispatch_id}{title}\n\n\
          How to work:\n\
-         - Ask the coordinator when you are blocked or need a decision: \"${{ORCH_BIN:-orch}}\" ask --question \"...\" [--options a,b]\n\
-         - Then end your turn. The answer is typed into your session. If told you have messages, run \"${{ORCH_BIN:-orch}}\" check.\n\
-         - Before you finish, run \"${{ORCH_BIN:-orch}}\" check in case the coordinator sent you notes.\n\
-         - When you are finished, run: \"${{ORCH_BIN:-orch}}\" done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
-           --report is the path of a markdown write-up with details, not a code file. Write it to .orch/{dispatch_id}.md in your working directory (create .orch/) so reports never collide.\n\
+         - Ask the coordinator when you are blocked or need a decision: \"${{CONCH_BIN:-conch}}\" ask --question \"...\" [--options a,b]\n\
+         - Then end your turn. The answer is typed into your session. If told you have messages, run \"${{CONCH_BIN:-conch}}\" check.\n\
+         - Before you finish, run \"${{CONCH_BIN:-conch}}\" check in case the coordinator sent you notes.\n\
+         - When you are finished, run: \"${{CONCH_BIN:-conch}}\" done --outcome succeeded|failed --summary \"...\" [--report <path>]\n\
+           --report is the path of a markdown write-up with details, not a code file. Write it to .conch/{dispatch_id}.md in your working directory (create .conch/) so reports never collide.\n\
          - After done, stop: make no further changes or commits.\n\
          - If a check, test or build fails, still report it with --outcome failed and say what failed.\n\
          - Never claim success without evidence, such as passing test output.\n\n\
@@ -169,13 +169,16 @@ fn spawn(
         argv: agents::argv_for(&a.agent, &prompt_file, &prompt)?,
         cwd: cwd.clone(),
         env: vec![
-            ("ORCH_RUN".into(), d.run_id.clone()),
-            ("ORCH_DISPATCH".into(), d.id.clone()),
-            ("ORCH_TASK".into(), task.id.clone()),
-            ("ORCH_DB".into(), ctx.db_path.to_string_lossy().into_owned()),
-            // Workers run the coordinator's own binary, not whatever `orch` PATH finds first.
+            ("CONCH_RUN".into(), d.run_id.clone()),
+            ("CONCH_DISPATCH".into(), d.id.clone()),
+            ("CONCH_TASK".into(), task.id.clone()),
             (
-                "ORCH_BIN".into(),
+                "CONCH_DB".into(),
+                ctx.db_path.to_string_lossy().into_owned(),
+            ),
+            // Workers run the coordinator's own binary, not whatever `conch` PATH finds first.
+            (
+                "CONCH_BIN".into(),
                 std::env::current_exe()?.to_string_lossy().into_owned(),
             ),
         ],
@@ -205,7 +208,7 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
             if git(&cwd, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
                 None
             } else {
-                eprintln!("orch: not a git repo, starting the worker in the current directory");
+                eprintln!("conch: not a git repo, starting the worker in the current directory");
                 Some(cwd)
             }
         }
@@ -408,7 +411,7 @@ pub fn read(ctx: &Ctx, id: &str, lines: usize, raw: bool) -> anyhow::Result<()> 
 pub fn close_all_panes(ctx: &mut Ctx, run_id: &str) -> anyhow::Result<()> {
     for d in ctx.store.list_dispatches(run_id, false)? {
         if let Err(e) = reap::close_pane(&mut ctx.store, &d) {
-            eprintln!("orch: could not close pane of {}: {e:#}", d.id);
+            eprintln!("conch: could not close pane of {}: {e:#}", d.id);
         }
     }
     Ok(())
@@ -417,7 +420,7 @@ pub fn close_all_panes(ctx: &mut Ctx, run_id: &str) -> anyhow::Result<()> {
 /// Stops a running dispatch (task back to pending). Used by `run-close --force`, so failures only warn.
 pub fn force_stop(ctx: &mut Ctx, d: &Dispatch) -> anyhow::Result<()> {
     if let Err(e) = reap::driver_stop(d) {
-        eprintln!("orch: could not close pane of {}: {e:#}", d.id);
+        eprintln!("conch: could not close pane of {}: {e:#}", d.id);
     }
     ctx.store.stop_dispatch(&d.id)?;
     Ok(())
