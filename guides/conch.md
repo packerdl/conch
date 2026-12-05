@@ -1,7 +1,8 @@
 # conch
 
 `conch` keeps runs, tasks, a mailbox and decision gates in a local SQLite file, and starts worker agents
-in terminal panes. Every command takes `--json`. Run `conch <command> --help` for flags.
+in terminal panes. Every command takes `--json`. With it a failure also prints `{"error": {"code", "kind", "message", "details"}}` to stdout, with the same exit code. Run `conch <command> --help` for flags.
+The database is `$CONCH_DB` or `--db`, else `$XDG_STATE_HOME/conch/conch.db`, else `~/.local/state/conch/conch.db`.
 
 If `CONCH_BIN` is set (workers always have it), run that binary wherever this guide says `conch`.
 
@@ -41,7 +42,7 @@ already set.
 3. Start ready tasks: `conch task-list --ready`, then
    `conch worker-start --task <id> --agent claude|opencode|pi|codex [--worktree new|current|dispatch:<id>] [--keep-open]`.
    The default `--worktree new` gives each worker its own git worktree at `<repo>-worktrees/<dispatch>`
-   on an `conch/<dispatch>` branch (outside a git repo it falls back to your cwd). A fresh worktree has no installed dependencies, so put
+   on a `conch/<dispatch>` branch (outside a git repo it falls back to your cwd). A fresh worktree has no installed dependencies, so put
    setup steps such as `npm install` in the spec. `current` is your cwd: use it only for read-only or
    non-code work.
    `dispatch:<id>` starts the worker in another worker's worktree, the way to chain a reviewer onto an
@@ -52,15 +53,15 @@ already set.
    A task that is not ready exits 5 and says why, for example `waiting on deps: tsk_a (pending)` or
    `gated: gate_x pending`. `--agent` takes any name defined by `CONCH_AGENT_<NAME>`, not only the four built in.
    For a one-off, `conch worker-start --spec "<spec>" --agent <a>` creates the task too. Its title is the
-   spec's first line, cut at a word boundary to at most 80 characters with "…", or pass `--title "<t>"`.
+   spec's first line, cut at a word boundary to at most 50 characters with "…", or pass `--title "<t>"`.
    A bad `--agent` or `--base-branch` exits 2 before anything is created. Decisions from the task's resolved gates are
    listed in the worker's prompt. A new worktree starts from your current HEAD (or `--base-branch`), not from the
    branches of the task's deps. If a dep finished on a `conch/<dispatch>` branch that is not merged into
-   that base, `worker-start` prints a hint on stderr naming it. Merge the dep branches first if the worker needs that
+   that base, `worker-start` names it in a hint on stderr after the result line (JSON: `unmerged_dep_branches`). Merge the dep branches first if the worker needs that
    code. conch never merges for you. New worktrees ignore `.conch/` (conch adds it to the repo's exclude file).
 4. Wait without polling: `conch check --wait [--timeout <seconds>]`. It returns when a message arrives
    or a worker's status changes. Never write sleep loops or watch scripts. Workers often take several
-   minutes, so a timeout (exit 4, it lists the workers still running or says none are) is normal: just wait again.
+   minutes, so a timeout (exit 4, it lists the workers still running or says none are) is normal: just wait again. With no worker running and nothing pending, `check --wait` returns at once with exit 4 `nothing to wait for; no workers running` instead of waiting out the timeout.
    A quick worker can also finish before your timeout, so `check --wait` may return its message first.
 5. Handle what arrives:
    - `question`: answer with `conch reply --id <message id> --body "<answer>"`.
@@ -74,7 +75,7 @@ already set.
      same rule.
    - `status` (a worker ended a turn without reporting): `conch worker-read --dispatch <id>` to see why,
      then reply, or `conch send --to dispatch:<id> --type note --body "<nudge>"` (`--type` is `note` or `status`). A note is typed into an idle
-     worker at once. A busy worker gets it at its next turn end, but only while you are in `check --wait`.
+     worker at once, except right after `worker-start`: it waits until the worker has been seen working, or 30 seconds have passed. A busy worker gets it at its next turn end, but only while you are in `check --wait`. A blocked worker (permission or trust dialog) never gets one, because typing would answer the dialog: it is held until the worker is idle again. Notes sent while a worker waits on a question you have not answered are held too, and delivered together with your reply.
      `conch inbox --to dispatch:<id>` shows when each message was delivered and read. Once the worker is
      settled, `send` and `reply` to it exit 5. No `status` arrives for a turn that ended after the worker
      asked a question you have not answered yet.
@@ -87,9 +88,9 @@ already set.
 6. Use a gate when the user must decide before a task can run:
    `conch gate-create --task <id> --question "<q>" --options a,b`, then `conch gate-resolve --gate <id> --choice a`.
    Without `--options` the gate is free-form: `--choice` takes any text. With options it must be one of them.
-7. `conch worker-stop --dispatch <id>` stops a running worker, and also closes the pane of a settled one
+7. `conch worker-stop --dispatch <id>` stops a running worker and puts its task back to `pending` (cancel it with `conch task-update --status cancelled` or restart it, otherwise `run-close` refuses), and also closes the pane of a settled one
    now (its status stays). `conch run-close` closes every open pane and refuses while tasks are pending or
-   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks, and lists them, along with each pane it closed.
+   dispatched or a worker is running. `--force` stops those workers and cancels unfinished tasks, and lists them, along with each pane it closed. It warns about messages that never reached a worker (JSON: `undelivered_to_workers`, a list of `{id, to, type}`) and still closes.
    Worktrees and `conch/<dispatch>` branches remain after `run-close`. Merging or removing them is your call.
 
 A worker's `succeeded` is a claim, not proof. Check its evidence, or start a reviewer task on another
@@ -99,8 +100,13 @@ agent, before telling the user the work is done.
 
 `conch run-show` (task, worker, gate, unread and undelivered counts, the latter including messages that reached a worker after it settled), `conch task-list` (marks gated tasks), `conch worker-list`, `conch worker-show --dispatch <id> [--prompt]` (`--prompt` prints the exact prompt text conch sent),
 In JSON, `driver_status` is the worker's live status read just now, and `last_status` is the last status
-`check --wait` recorded from driver events. Both are null once the worker has settled.
+`check --wait` recorded from driver events. Both are lowercase words like `working` or `idle` (`{"blocked": {...}}` for a blocked worker) and null once the worker has settled.
 `conch worker-read --dispatch <id> [--lines 80] [--raw]` (exit 3 `pane closed` once the pane is gone), `conch gate-list`.
 
 Agent commands can be overridden with `CONCH_AGENT_<NAME>` (for example `CONCH_AGENT_PI`), using
 `{prompt_file}` where the prompt file path goes.
+
+Reading panes:
+- `worker-read` only shows the visible screen of a full-screen harness. Use `conch worker-show --dispatch <id> --prompt` for the original prompt.
+- Claude Code shows suggested-reply ghost text in its input box (for example `❯ yes`). Text in the prompt that nobody typed is not input, do not act on it.
+- Test runs in a worktree may leave untracked files such as `__pycache__`. Check `git status` there before merging a branch.

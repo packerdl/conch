@@ -341,6 +341,29 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Records that the harness reported `working` at least once since spawn.
+    pub fn mark_seen_working(&mut self, id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("UPDATE dispatches SET seen_working = 1 WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    }
+
+    /// Whether messages may be typed into the worker: it has been seen working, or `grace_ms` have
+    /// passed since it started (harnesses can report `idle` while still booting).
+    pub fn delivery_ready(&self, id: &str, grace_ms: i64) -> Result<bool, StoreError> {
+        let (seen, since): (bool, i64) = self
+            .conn
+            .query_row(
+                "SELECT seen_working, COALESCE(started_at, created_at) FROM dispatches WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
+        Ok(seen || now_ms() - since >= grace_ms)
+    }
+
     /// Keeps the pane open from now on: cancels a scheduled close.
     pub fn set_keep_open(&mut self, id: &str) -> Result<Dispatch, StoreError> {
         self.write(|tx| {
@@ -377,6 +400,9 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("dispatch {id}")))?;
+            if matches!(status, WorkerStatus::Working) {
+                tx.execute("UPDATE dispatches SET seen_working = 1 WHERE id = ?1", [id])?;
+            }
             if cur != "running" || last.as_deref() == Some(encoded.as_str()) {
                 return Ok(None);
             }
@@ -395,7 +421,14 @@ impl Store {
                         [format!("dispatch:{id}")],
                         |r| r.get(0),
                     )?;
-                    if asking {
+                    // Pending notes are about to be typed in, so the worker will continue.
+                    let pending: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM messages
+                         WHERE to_addr = ?1 AND delivered_at IS NULL AND read_at IS NULL)",
+                        [format!("dispatch:{id}")],
+                        |r| r.get(0),
+                    )?;
+                    if asking || pending {
                         return Ok(None);
                     }
                     (
@@ -436,7 +469,7 @@ impl Store {
                 WorkerStatus::Error { msg } => {
                     ("escalation", "worker error".to_string(), msg.clone())
                 }
-                WorkerStatus::Idle | WorkerStatus::Working => return Ok(None),
+                WorkerStatus::Idle | WorkerStatus::Working | WorkerStatus::Starting => return Ok(None),
             };
             let mid = insert_message(
                 tx,

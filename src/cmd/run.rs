@@ -120,6 +120,16 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
         .into_iter()
         .filter(|d| d.status != "running" && !reap::is_closed(d))
         .collect();
+    let mut undelivered: Vec<UndeliveredMsg> = vec![];
+    for d in ctx.store.list_dispatches(&id, false)? {
+        for m in ctx.store.undelivered(&d.id)? {
+            undelivered.push(UndeliveredMsg {
+                id: m.id,
+                to: format!("dispatch:{}", d.id),
+                kind: m.kind,
+            });
+        }
+    }
     for d in &running {
         worker::force_stop(ctx, d)?;
     }
@@ -143,6 +153,18 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
     if stopped.is_empty() && cancelled.is_empty() && panes.is_empty() {
         out.push("  nothing to stop or cancel".into());
     }
+    // Last, so the indented lines above never read as part of the warning.
+    if !undelivered.is_empty() {
+        out.push(format!(
+            "warning: {} message(s) to workers were never delivered: {}",
+            undelivered.len(),
+            undelivered
+                .iter()
+                .map(|m| format!("msg {} -> {}", m.id, &m.to["dispatch:".len()..]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     emit(
         ctx.json,
         &Closed {
@@ -150,6 +172,7 @@ pub fn close(ctx: &mut Ctx, force: bool) -> anyhow::Result<()> {
             stopped,
             cancelled,
             closed_panes,
+            undelivered_to_workers: undelivered,
         },
         &out.join("\n"),
     )
@@ -163,4 +186,14 @@ struct Closed {
     stopped: Vec<String>,
     cancelled: Vec<String>,
     closed_panes: Vec<String>,
+    /// Messages no worker received or read.
+    undelivered_to_workers: Vec<UndeliveredMsg>,
+}
+
+#[derive(Serialize)]
+struct UndeliveredMsg {
+    id: i64,
+    to: String,
+    #[serde(rename = "type")]
+    kind: String,
 }

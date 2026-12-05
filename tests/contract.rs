@@ -15,7 +15,11 @@ fn contract<D: Driver>(d: &D) {
         label: "contract".into(),
     };
     let h = d.spawn(&spec).unwrap();
-    assert_eq!(d.status(&h).unwrap(), WorkerStatus::Working);
+    // A process that has not reported a status yet is Starting; drivers without status reporting may say Working.
+    assert!(matches!(
+        d.status(&h).unwrap(),
+        WorkerStatus::Starting | WorkerStatus::Working
+    ));
     d.send(&h, "hello contract").unwrap();
     assert!(d.read(&h, 10).unwrap().contains("hello contract"));
     d.stop(&h).unwrap();

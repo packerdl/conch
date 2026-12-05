@@ -29,6 +29,7 @@ it. It refuses to overwrite anything you edited, and `--dry-run` shows the plan 
 Upgrade: run the same `cargo install` command with `--force`. The stub tells agents to run `conch skill get`, so
 the guide they read always matches the installed binary. Run `conch skill install` again only if it reports the
 stub is outdated (`conch skill status`).
+The tool was renamed from `orch`. State moved to `~/.local/state/conch/`, and old runs stay in `~/.local/state/orch/` (safe to delete).
 
 Uninstall: `conch skill uninstall`, then `cargo uninstall conch`.
 

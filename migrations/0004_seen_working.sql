@@ -1,0 +1,1 @@
+ALTER TABLE dispatches ADD COLUMN seen_working INTEGER NOT NULL DEFAULT 0;

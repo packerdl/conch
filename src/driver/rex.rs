@@ -237,7 +237,7 @@ impl Driver for RexDriver {
             .as_array()
             .and_then(|r| r.last())
             .and_then(status_of_record)
-            .unwrap_or(WorkerStatus::Working))
+            .unwrap_or(WorkerStatus::Starting))
     }
 
     /// Assumes every handle lives in the current session (see the module note).

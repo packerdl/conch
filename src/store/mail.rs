@@ -169,6 +169,17 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Whether the worker asked a question nobody has replied to yet.
+    pub fn has_open_question(&self, dispatch_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages q
+             WHERE q.from_addr = ?1 AND q.type = 'question'
+               AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = q.id))",
+            [format!("dispatch:{dispatch_id}")],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Undelivered messages addressed to any of the run's workers, settled ones too (those were lost).
     pub fn undelivered_to_workers(&self, run_id: &str) -> Result<usize, StoreError> {
         let n: i64 = self.conn.query_row(

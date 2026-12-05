@@ -9,7 +9,7 @@ pub struct Cli {
     /// Print JSON instead of human text
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
-    /// SQLite database path
+    /// SQLite database path (default: $XDG_STATE_HOME/conch/conch.db, else ~/.local/state/conch/conch.db)
     #[arg(long, global = true, env = "CONCH_DB", help_heading = "Global options")]
     pub db: Option<PathBuf>,
     /// Run id (default: the single active run)
@@ -243,7 +243,7 @@ pub struct WorkerStart {
     /// Create a task from a spec file and start it
     #[arg(long)]
     pub spec_file: Option<PathBuf>,
-    /// Title for the task created from --spec or --spec-file (default: the spec's first line, cut at 80 characters)
+    /// Title for the task created from --spec or --spec-file (default: the spec's first line, cut at 50 characters)
     #[arg(long, conflicts_with = "task")]
     pub title: Option<String>,
     /// Agent to run: claude, opencode, pi or codex, or any name defined by CONCH_AGENT_<NAME>

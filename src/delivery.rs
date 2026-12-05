@@ -23,11 +23,25 @@ fn text(pending: &[Message]) -> String {
     }
 }
 
-/// If the running worker `dispatch_id` is Idle, Done or Blocked and has undelivered messages, types them
-/// in and sets `delivered_at`. A Working worker keeps them pending. Returns whether anything was typed.
+/// How long after start a worker may receive messages without having been seen `working`.
+fn grace_ms() -> i64 {
+    std::env::var("CONCH_DELIVERY_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30_000)
+}
+
+/// If the running worker `dispatch_id` is Idle or Done and has undelivered messages, types them in and
+/// sets `delivered_at`. A Working, Starting or Blocked worker keeps them pending (typing into a blocked
+/// worker would answer its permission dialog), and so does a worker with an unanswered question, and one never seen `working` until the grace
+/// period after start has passed. Returns whether anything was typed.
 pub fn deliver(store: &mut Store, dispatch_id: &str) -> anyhow::Result<bool> {
     let pending = store.undelivered(dispatch_id)?;
     if pending.is_empty() {
+        return Ok(false);
+    }
+    // A worker waiting on its question gets everything together once the reply is stored.
+    if store.has_open_question(dispatch_id)? {
         return Ok(false);
     }
     let d = store.get_dispatch(dispatch_id)?;
@@ -35,8 +49,12 @@ pub fn deliver(store: &mut Store, dispatch_id: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     let drv = driver::select(&d.driver)?;
-    if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } =
-        drv.status(&h).map_err(|e| pane_gone(dispatch_id, e))?
+    let status = drv.status(&h).map_err(|e| pane_gone(dispatch_id, e))?;
+    if status == WorkerStatus::Working {
+        store.mark_seen_working(dispatch_id)?;
+    }
+    if let WorkerStatus::Idle | WorkerStatus::Done = status
+        && store.delivery_ready(dispatch_id, grace_ms())?
     {
         drv.send(&h, &text(&pending))
             .map_err(|e| pane_gone(dispatch_id, e))?;

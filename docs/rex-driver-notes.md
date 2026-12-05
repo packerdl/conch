@@ -34,6 +34,12 @@ not default to the caller's session. Do not send input to the caller's own pane.
   after the exit, so check `last_exit` first.
 - `program_status` returns `{"records":[...]}`. A shell with no OSC 7501 report has `records: []`, which the
   driver treats as Working.
+- A fresh pane has no `program_status` record until the harness reports one (about 80 ms after spawn the block
+  exists, the harness takes seconds). The driver maps an empty `records` to `Starting`, not `Working`. Treating it as
+  `Working` set `seen_working` before the harness booted, so Claude Code's boot-time `idle` report passed the
+  delivery check and a note was typed in just before it submitted its initial prompt. Only a real `working` record
+  counts. A harness that never reports stays `Starting`, so its notes wait for the 30 second grace but it never
+  reports `idle` either. `program_status_removed` still maps to `Working` (removal has not been observed).
 - A `state=` report with an empty state produced no `program_status_removed` event, so removal is unobserved.
 - `rex events` keeps running after its reader goes away until its next event, so the driver runs it under a
   small `sh` wrapper that kills it when conch's pipe closes. `program_status_changed` for `done` is followed by

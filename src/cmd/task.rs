@@ -29,7 +29,7 @@ pub fn list(ctx: &Ctx, ready: bool, status: Option<&str>) -> anyhow::Result<()> 
                 } else {
                     t.status.clone()
                 },
-                truncate_words(&t.title, 80),
+                truncate_words(&t.title, 50),
                 t.deps.join(","),
             ]
         })
@@ -48,5 +48,9 @@ pub fn update(
     note: Option<&str>,
 ) -> anyhow::Result<()> {
     let t = ctx.store.update_task(id, status, note)?;
-    emit(ctx.json, &t, &line(&t))
+    let mut human = line(&t);
+    if let Some(n) = note {
+        human.push_str(&format!("\nnote: {n}"));
+    }
+    emit(ctx.json, &t, &human)
 }

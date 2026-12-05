@@ -8,6 +8,8 @@ use serde_json::Value;
 struct Env {
     dir: tempfile::TempDir,
     run: Option<String>,
+    /// `CONCH_DELIVERY_GRACE_MS`, 0 unless a test is about the boot grace.
+    grace: &'static str,
 }
 
 impl Env {
@@ -15,6 +17,7 @@ impl Env {
         Self {
             dir: tempfile::tempdir().unwrap(),
             run: None,
+            grace: "0",
         }
     }
 
@@ -30,6 +33,7 @@ impl Env {
             .env("CONCH_MOCK_DIR", self.mock_dir())
             .env("CONCH_DRIVER", "mock")
             .env("CONCH_CLOSE_DELAY", "3600")
+            .env("CONCH_DELIVERY_GRACE_MS", self.grace)
             .env_remove("CONCH_RUN")
             .env_remove("CONCH_DISPATCH")
             .env_remove("CONCH_TASK");
@@ -200,7 +204,7 @@ fn full_flow() {
     ]);
     let dsp = s(&started, "id");
     assert_eq!(s(&started, "status"), "running");
-    assert_eq!(started["driver_status"], "Working");
+    assert_eq!(started["driver_status"], "working");
     let handle = s(&started, "handle");
     let st = env.mock();
     assert_eq!(st.spawned.len(), 1);
@@ -803,7 +807,7 @@ fn last_status_is_a_json_value() {
         .assert()
         .code(4);
     let list = env.json(&["worker-list"]);
-    assert_eq!(list[0]["last_status"], "Idle");
+    assert_eq!(list[0]["last_status"], "idle");
 }
 
 #[test]
@@ -1136,7 +1140,7 @@ fn worker_show_prompt_prints_the_exact_prompt() {
 }
 
 #[test]
-fn derived_titles_are_cut_at_80_chars_and_the_prompt_shows_each_part_once() {
+fn derived_titles_are_cut_at_50_chars_and_the_prompt_shows_each_part_once() {
     let mut env = Env::new();
     env.run();
     let long =
@@ -1150,7 +1154,7 @@ fn derived_titles_are_cut_at_80_chars_and_the_prompt_shows_each_part_once() {
     ]);
     let title = s(&env.json(&["task-list"])[0], "title");
     assert!(
-        title.ends_with('\u{2026}') && title.chars().count() <= 80,
+        title.ends_with('\u{2026}') && title.chars().count() <= 50,
         "{title}"
     );
     assert!(
@@ -1218,7 +1222,7 @@ fn settled_dispatches_do_not_keep_a_stale_last_status() {
     env.cmd(&["check", "--wait", "--timeout", "1"])
         .assert()
         .code(4);
-    assert_eq!(env.show(&ds[0])["last_status"], "Idle");
+    assert_eq!(env.show(&ds[0])["last_status"], "idle");
 
     env.done(&ds[0], &[]);
     env.set_status(&ds[1], WorkerStatus::Exited { code: Some(1) });
@@ -1276,7 +1280,7 @@ fn check_wait_timeout_lists_what_is_still_running() {
         .code(4);
     assert_eq!(
         out.get_output().stderr,
-        b"conch: timed out; no workers running\n"
+        b"conch: nothing to wait for; no workers running\n"
     );
 }
 
@@ -1849,14 +1853,355 @@ fn new_worktrees_exclude_reports_and_hint_at_unmerged_dep_branches() {
 
     let branch = format!("conch/{}", s(&da, "id"));
     let (db, hint) = at(&env, &["worker-start", "--task", &b, "--agent", "claude"]);
+    assert_eq!(db["unmerged_dep_branches"], serde_json::json!([branch]));
+    assert!(hint.is_empty(), "{hint}");
+    // Text mode: the hint is on stderr, and the result line comes first on a merged 2>&1.
+    env.json(&["worker-stop", "--dispatch", &s(&db, "id")]);
+    env.json(&["task-update", "--task", &b, "--status", "pending"]);
+    let out = env
+        .cmd(&["worker-start", "--task", &b, "--agent", "claude"])
+        .current_dir(&repo)
+        .assert()
+        .success();
+    let o = out.get_output();
+    let hint = String::from_utf8(o.stderr.clone()).unwrap();
     assert!(
         hint.contains(&format!("Unmerged dep branches: {branch}")),
         "{hint}"
     );
+    let stdout = String::from_utf8(o.stdout.clone()).unwrap();
+    let dsp = stdout.split_whitespace().next().unwrap();
+    assert!(
+        dsp.starts_with("dsp_") && !hint.starts_with("dsp_"),
+        "{stdout}"
+    );
+    let db = env.show(&serde_json::json!({ "id": dsp }));
     // Once merged into HEAD there is nothing to say.
     env.json(&["worker-stop", "--dispatch", &s(&db, "id")]);
     git_in(&repo, &["merge", "-q", &branch]);
     env.json(&["task-update", "--task", &b, "--status", "pending"]);
     let (_, hint) = at(&env, &["worker-start", "--task", &b, "--agent", "claude"]);
     assert!(!hint.contains("Unmerged"), "{hint}");
+}
+
+#[test]
+fn coordinator_wait_returns_at_once_when_nothing_can_arrive() {
+    let mut env = Env::new();
+    env.run();
+    let t = std::time::Instant::now();
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "30"])
+        .assert()
+        .code(4);
+    assert!(t.elapsed().as_secs() < 10);
+    assert_eq!(
+        out.get_output().stderr,
+        b"conch: nothing to wait for; no workers running\n"
+    );
+
+    // A settled worker's message is returned before the early exit.
+    let a = env.start(&[]);
+    env.done(&a, &[]);
+    let msgs = env.json(&["check", "--wait", "--timeout", "30"]);
+    assert_eq!(msgs[0]["type"], "worker_done");
+
+    // A worker has nothing to infer from the run, so it still waits out its timeout.
+    let t = std::time::Instant::now();
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "1"])
+        .env("CONCH_DISPATCH", s(&a, "id"))
+        .assert()
+        .code(4);
+    assert!(t.elapsed().as_millis() >= 900);
+    assert_eq!(out.get_output().stderr, b"conch: timed out\n");
+}
+
+#[test]
+fn wait_ends_soon_after_the_last_worker_settles_without_a_message() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let t = std::time::Instant::now();
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            env.cmd(&["check", "--wait", "--timeout", "30"])
+                .assert()
+                .code(4)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        env.json(&["worker-stop", "--dispatch", &s(&a, "id")]);
+        let out = h.join().unwrap();
+        assert_eq!(
+            out.get_output().stderr,
+            b"conch: nothing to wait for; no workers running\n"
+        );
+    });
+    assert!(t.elapsed().as_secs() < 15);
+}
+
+#[test]
+fn run_close_warns_about_undelivered_messages_and_still_closes() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let id = s(&a, "id");
+    env.json(&[
+        "send",
+        "--to",
+        &format!("dispatch:{id}"),
+        "--type",
+        "note",
+        "--body",
+        "late",
+    ]);
+    env.done(&a, &[]);
+    let human = env.text(&["run-close"]);
+    assert!(
+        human.contains("warning: 1 message(s) to workers were never delivered: msg 1 -> ")
+            && human.contains(&id),
+        "{human}"
+    );
+
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.json(&[
+        "send",
+        "--to",
+        &format!("dispatch:{}", s(&a, "id")),
+        "--type",
+        "note",
+        "--body",
+        "late",
+    ]);
+    env.done(&a, &[]);
+    let closed = env.json(&["run-close"]);
+    assert_eq!(closed["status"], "closed");
+    let u = closed["undelivered_to_workers"].as_array().unwrap();
+    assert_eq!(u.len(), 1);
+    assert_eq!(
+        u[0],
+        serde_json::json!({"id": 1, "to": format!("dispatch:{}", s(&a, "id")), "type": "note"})
+    );
+}
+
+#[test]
+fn json_errors_are_objects_on_stdout_with_the_same_exit_code() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let out = env
+        .cmd(&["run-close", "--json"])
+        .assert()
+        .code(5)
+        .get_output()
+        .clone();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("open work"));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let e = &v["error"];
+    assert_eq!(e["code"], 5);
+    assert_eq!(e["kind"], "conflict");
+    assert!(s(e, "message").starts_with("run "), "{e}");
+    assert!(
+        e["details"][0]
+            .as_str()
+            .unwrap()
+            .contains(&s(&a, "task_id")),
+        "{e}"
+    );
+
+    env.done(&a, &[]);
+    env.json(&["check"]);
+    let out = env
+        .cmd(&["check", "--wait", "--timeout", "30", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["kind"], "timeout");
+    assert_eq!(
+        v["error"]["message"],
+        "nothing to wait for; no workers running"
+    );
+    assert_eq!(v["error"]["details"], serde_json::json!([]));
+}
+
+#[test]
+fn note_is_held_until_the_worker_was_seen_working_or_the_grace_passed() {
+    let mut env = Env::new();
+    env.grace = "3600000";
+    env.run();
+    let a = env.start(&[]);
+    let to = format!("dispatch:{}", s(&a, "id"));
+    let send = |body: &str| env.json(&["send", "--to", &to, "--type", "note", "--body", body]);
+
+    // A booting harness reports idle before it ran its prompt.
+    env.set_status(&a, WorkerStatus::Idle);
+    assert!(send("early")["delivered_at"].is_null());
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert!(env.mock().sent.is_empty());
+
+    // Seen working, then idle again: delivered.
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    env.set_status(&a, WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.mock().sent[0].text, "Note from coordinator: early");
+
+    // Never seen working, but the grace period has passed.
+    let b = env.start(&[]);
+    env.set_status(&b, WorkerStatus::Idle);
+    let m = env.json(&[
+        "send",
+        "--to",
+        &format!("dispatch:{}", s(&b, "id")),
+        "--type",
+        "note",
+        "--body",
+        "late",
+    ]);
+    assert!(m["delivered_at"].is_null());
+    let mut c = env.cmd(&["check", "--wait", "--timeout", "1"]);
+    c.env("CONCH_DELIVERY_GRACE_MS", "0").assert().code(4);
+    assert_eq!(env.mock().sent[1].text, "Note from coordinator: late");
+}
+
+#[test]
+fn blocked_worker_keeps_the_note_until_it_is_idle() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let to = format!("dispatch:{}", s(&a, "id"));
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    // Typing into a permission dialog would press Enter and approve it.
+    env.set_status(
+        &a,
+        WorkerStatus::Blocked {
+            kind: "permission".into(),
+            msg: "run rm".into(),
+        },
+    );
+    let m = env.json(&["send", "--to", &to, "--type", "note", "--body", "hold"]);
+    assert!(m["delivered_at"].is_null());
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["escalation"]);
+    assert!(env.mock().sent.is_empty());
+
+    env.set_status(&a, WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.mock().sent[0].text, "Note from coordinator: hold");
+}
+
+#[test]
+fn note_to_a_worker_with_an_open_question_waits_for_the_reply() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let (id, task) = (s(&a, "id"), s(&a, "task_id"));
+    let to = format!("dispatch:{id}");
+    let q = env.worker_json(&id, &task, &["ask", "--question", "q?"]);
+    env.set_status(&a, WorkerStatus::Idle);
+    let m = env.json(&["send", "--to", &to, "--type", "note", "--body", "fyi"]);
+    assert!(m["delivered_at"].is_null());
+    assert!(env.mock().sent.is_empty());
+    let qid = q["id"].as_i64().unwrap().to_string();
+    env.json(&["reply", "--id", &qid, "--body", "yes"]);
+    let sent = env.mock().sent;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].text,
+        "You have new conch messages. Run: conch check"
+    );
+}
+
+#[test]
+fn starting_neither_counts_as_working_nor_delivers() {
+    let mut env = Env::new();
+    env.grace = "3600000";
+    env.run();
+    let a = env.start(&[]);
+    let to = format!("dispatch:{}", s(&a, "id"));
+    env.set_status(&a, WorkerStatus::Starting);
+    let m = env.json(&["send", "--to", &to, "--type", "note", "--body", "early"]);
+    assert!(m["delivered_at"].is_null());
+    // No message is posted for it either.
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    // Starting did not mark seen_working, so the boot-time idle still holds the note.
+    env.set_status(&a, WorkerStatus::Idle);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert!(env.mock().sent.is_empty());
+    let shown = env.text(&["worker-show", "--dispatch", &s(&a, "id")]);
+    assert!(shown.contains("driver status: idle"), "{shown}");
+    env.set_status(&a, WorkerStatus::Starting);
+    let shown = env.text(&["worker-list"]);
+    assert!(shown.contains("starting"), "{shown}");
+}
+
+#[test]
+fn turn_end_with_a_pending_note_posts_no_status() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    env.json(&[
+        "send",
+        "--to",
+        &format!("dispatch:{}", s(&a, "id")),
+        "--type",
+        "note",
+        "--body",
+        "keep going",
+    ]);
+    env.set_status(&a, WorkerStatus::Done);
+    // The note is typed in and the worker continues, so there is nothing to report.
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    assert_eq!(env.mock().sent.len(), 1);
+    // Without a pending note the same turn end is reported.
+    env.set_status(&a, WorkerStatus::Working);
+    env.cmd(&["check", "--wait", "--timeout", "1"])
+        .assert()
+        .code(4);
+    env.set_status(&a, WorkerStatus::Done);
+    let out = env.json(&["check", "--wait", "--timeout", "5"]);
+    assert_eq!(types(&out), ["status"]);
+}
+
+#[test]
+fn task_update_echoes_the_note() {
+    let mut env = Env::new();
+    env.run();
+    let a = env.start(&[]);
+    let human = env.text(&[
+        "task-update",
+        "--task",
+        &s(&a, "task_id"),
+        "--note",
+        "hello",
+    ]);
+    assert!(human.ends_with("\nnote: hello\n"), "{human}");
+}
+
+#[test]
+fn db_help_shows_the_default_path() {
+    let env = Env::new();
+    let out = env.text(&["--help"]);
+    assert!(out.contains(".local/state/conch/conch.db"), "{out}");
+    assert!(out.contains("XDG_STATE_HOME"), "{out}");
 }

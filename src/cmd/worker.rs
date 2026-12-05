@@ -24,6 +24,9 @@ struct View {
     prompt: Option<String>,
     /// Elapsed time from spawn to settle, or to now while running.
     duration_ms: Option<i64>,
+    /// Only from `worker-start`: dep branches the new worktree's base does not contain.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unmerged_dep_branches: Vec<String>,
 }
 
 fn duration_ms(d: &Dispatch) -> Option<i64> {
@@ -68,6 +71,7 @@ fn view(d: Dispatch) -> View {
         dispatch: d,
         driver_status,
         prompt: None,
+        unmerged_dep_branches: vec![],
     }
 }
 
@@ -141,24 +145,17 @@ fn exclude_reports(worktree: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hints on stderr at the dep branches that the new worktree's base does not contain yet.
-fn warn_unmerged_deps(ctx: &Ctx, task: &Task, base: Option<&str>) {
+/// The dep branches that the new worktree's base does not contain yet.
+fn unmerged_deps(ctx: &Ctx, task: &Task, base: Option<&str>) -> Vec<String> {
     let Ok(ids) = ctx.store.succeeded_dispatches(&task.deps) else {
-        return;
+        return vec![];
     };
     let base = base.unwrap_or("HEAD");
-    let unmerged: Vec<String> = ids
-        .into_iter()
+    ids.into_iter()
         .map(|id| format!("conch/{id}"))
         .filter(|b| git(Path::new("."), &["rev-parse", "--verify", "--quiet", b]).is_ok())
         .filter(|b| git(Path::new("."), &["merge-base", "--is-ancestor", b, base]).is_err())
-        .collect();
-    if !unmerged.is_empty() {
-        eprintln!(
-            "conch: this worker starts from {base}, which does not contain the work of its deps. Unmerged dep branches: {}. Merge them first if the worker needs that code.",
-            unmerged.join(", ")
-        );
-    }
+        .collect()
 }
 
 fn prompt(task: &Task, dispatch_id: &str, gates: &[Gate]) -> String {
@@ -208,12 +205,13 @@ fn spawn(
     task: &Task,
     d: &Dispatch,
     reuse: Option<PathBuf>,
-) -> anyhow::Result<Dispatch> {
+) -> anyhow::Result<(Dispatch, Vec<String>)> {
+    let mut unmerged = vec![];
     let cwd = match reuse {
         Some(path) => path,
         None => {
             let path = new_worktree(&d.id, a.base_branch.as_deref())?;
-            warn_unmerged_deps(ctx, task, a.base_branch.as_deref());
+            unmerged = unmerged_deps(ctx, task, a.base_branch.as_deref());
             path
         }
     };
@@ -256,12 +254,13 @@ fn spawn(
     };
     // No store transaction is open here.
     let handle = driver.spawn(&spec)?;
-    Ok(ctx.store.finish_spawn(
+    let d = ctx.store.finish_spawn(
         &d.id,
         &handle.0,
         Some(&cwd.to_string_lossy()),
         &prompt_file.to_string_lossy(),
-    )?)
+    )?;
+    Ok((d, unmerged))
 }
 
 pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
@@ -323,7 +322,7 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
             let spec = read_text(a.spec.clone(), a.spec_file.as_deref())?;
             let title = a.title.clone().unwrap_or_else(|| {
                 let first = spec.lines().map(str::trim).find(|l| !l.is_empty());
-                truncate_words(first.unwrap_or("task"), 80)
+                truncate_words(first.unwrap_or("task"), 50)
             });
             ctx.store.create_task(&run, &title, &spec, &[], None)?
         }
@@ -332,13 +331,22 @@ pub fn start(ctx: &mut Ctx, a: WorkerStart) -> anyhow::Result<()> {
         .store
         .begin_dispatch(&run, &task.id, &a.agent, driver.name(), a.keep_open)?;
     match spawn(ctx, driver.as_ref(), &a, &task, &d, reuse) {
-        Ok(d) => {
-            let v = view(d);
+        Ok((d, unmerged)) => {
+            let mut v = view(d);
+            v.unmerged_dep_branches = unmerged;
             emit(
                 ctx.json,
                 &v,
                 &format!("{}\ntitle: {}", line(&v), task.title),
-            )
+            )?;
+            // After the result line, so a script reading the first `dsp_` id never gets a dep's.
+            if !ctx.json && !v.unmerged_dep_branches.is_empty() {
+                eprintln!(
+                    "conch: this worker's base does not contain the work of its deps. Merge them first if the worker needs that code. Unmerged dep branches: {}",
+                    v.unmerged_dep_branches.join(", ")
+                );
+            }
+            Ok(())
         }
         Err(e) => {
             ctx.store.fail_spawn(&d.id)?;
@@ -527,6 +535,7 @@ pub fn stop(ctx: &mut Ctx, id: &str) -> anyhow::Result<()> {
         dispatch: d,
         driver_status: None,
         prompt: None,
+        unmerged_dep_branches: vec![],
     };
     emit(ctx.json, &v, &format!("{id} {what}"))
 }

@@ -106,19 +106,32 @@ pub struct SpawnSpec {
     pub label: String,
 }
 
+/// Serialized in lowercase, matching the text output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WorkerStatus {
+    /// Nothing reported yet: the harness has not started. Never counts as `working`.
+    #[serde(alias = "Starting")]
+    Starting,
+    // Aliases read rows written before the switch to lowercase.
+    #[serde(alias = "Working")]
     Working,
+    #[serde(alias = "Idle")]
     Idle,
+    #[serde(alias = "Blocked")]
     Blocked { kind: String, msg: String },
+    #[serde(alias = "Done")]
     Done,
+    #[serde(alias = "Error")]
     Error { msg: String },
+    #[serde(alias = "Exited")]
     Exited { code: Option<i32> },
 }
 
 impl std::fmt::Display for WorkerStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Starting => write!(f, "starting"),
             Self::Working => write!(f, "working"),
             Self::Idle => write!(f, "idle"),
             Self::Blocked { kind, msg } => write!(f, "blocked ({kind}): {msg}"),
@@ -127,5 +140,25 @@ impl std::fmt::Display for WorkerStatus {
             Self::Exited { code: Some(c) } => write!(f, "exited with code {c}"),
             Self::Exited { code: None } => write!(f, "exited"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkerStatus;
+
+    #[test]
+    fn status_reads_old_capitalized_rows() {
+        let old: WorkerStatus = serde_json::from_str(r#""Working""#).unwrap();
+        assert_eq!(old, WorkerStatus::Working);
+        let old: WorkerStatus = serde_json::from_str(r#"{"Exited":{"code":1}}"#).unwrap();
+        assert_eq!(old, WorkerStatus::Exited { code: Some(1) });
+        assert_eq!(
+            serde_json::to_string(&WorkerStatus::Idle).unwrap(),
+            r#""idle""#
+        );
+        let old: WorkerStatus = serde_json::from_str(r#""Starting""#).unwrap();
+        assert_eq!(old, WorkerStatus::Starting);
+        assert_eq!(WorkerStatus::Starting.to_string(), "starting");
     }
 }

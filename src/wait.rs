@@ -31,13 +31,13 @@ pub struct Wait<'a> {
 
 impl Wait<'_> {
     /// Records a status, schedules the pane close if it settled the dispatch, and delivers pending
-    /// messages once the worker is waiting for input.
+    /// messages once the worker is idle (never while blocked on a dialog).
     fn apply(&self, store: &mut Store, id: &str, status: &WorkerStatus) -> anyhow::Result<()> {
         let posted = store.apply_status(id, status, reap::delay_ms())?;
         if matches!(status, WorkerStatus::Exited { .. }) && posted.is_some() {
             reap::schedule(store, self.db, id, false);
         }
-        if let WorkerStatus::Idle | WorkerStatus::Done | WorkerStatus::Blocked { .. } = status
+        if let WorkerStatus::Idle | WorkerStatus::Done = status
             && let Err(e) = delivery::deliver(store, id)
         {
             eprintln!("conch: could not deliver messages to {id}: {e:#}");
@@ -116,6 +116,10 @@ impl Wait<'_> {
             let msgs = store.inbox(self.addr, self.types, self.peek)?;
             if !msgs.is_empty() {
                 return Ok(msgs);
+            }
+            // Re-checked every pass: the last worker may settle without leaving a message.
+            if self.coordinator && store.list_dispatches(self.run_id, true)?.is_empty() {
+                return Err(CliError::NothingToWait.into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {

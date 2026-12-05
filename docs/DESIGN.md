@@ -20,7 +20,8 @@ being tied to a terminal app: terminal control lives behind a swappable `Driver`
 
 ```rust
 pub struct SpawnSpec { pub argv: Vec<String>, pub cwd: PathBuf, pub env: Vec<(String, String)>, pub label: String }
-pub enum WorkerStatus { Working, Idle, Blocked { kind: String, msg: String }, Done, Error { msg: String }, Exited { code: Option<i32> } }
+/// Serialized lowercase (`"working"`, `{"blocked": {...}}`), like the text output. `Starting` means no status has been reported yet.
+pub enum WorkerStatus { Starting, Working, Idle, Blocked { kind: String, msg: String }, Done, Error { msg: String }, Exited { code: Option<i32> } }
 
 pub trait Driver {
     fn name(&self) -> &'static str;
@@ -52,7 +53,7 @@ Driver selection: `CONCH_DRIVER` env, default `rex`. `mock` exists for tests.
 
 ## State
 
-DB path: `CONCH_DB`, else `$XDG_STATE_HOME/conch/conch.db`, else `~/.local/state/conch/conch.db`.
+DB path: `CONCH_DB`, else `$XDG_STATE_HOME/conch/conch.db`, else `~/.local/state/conch/conch.db`. `--db --help` shows this default.
 Every connection: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Every write uses an
 `IMMEDIATE` transaction. Never hold a transaction across a driver call. Times are unix milliseconds.
 IDs are a prefix plus a short random suffix (`run_`, `tsk_`, `dsp_`, `gate_`); message IDs are integers.
@@ -69,7 +70,7 @@ to null, so a settled dispatch never shows a stale `Working`.
 They also record `worktree` (the directory the worker ran in, always set), `keep_open`, `summary` and
 `report_path` (from `conch done`), `started_at`/`settled_at`, `close_at` (when the pane is due to close) and
 `closed_at` (when conch closed it). A pane is open while the dispatch has a handle and no `closed_at`.
-Messages record `created_at`, `delivered_at` (typed into the worker's terminal, or read by the recipient) and `read_at`.
+Dispatches also record `seen_working` (the harness reported `working` at least once since spawn, set by `apply_status` and by delivery, never by `Starting`). Messages record `created_at`, `delivered_at` (typed into the worker's terminal, or read by the recipient) and `read_at`.
 
 A task only counts as ready while its run is `active`. A closed run is read-only: `task-create`, `task-update`,
 `worker-start`, `send`, `reply`, `ask`, `done`, `gate-create` and `gate-resolve` exit 5 `run <id> is closed`
@@ -81,18 +82,19 @@ A worker whose dispatch is no longer `running` (settled, stopped or failed) cann
 ## Verbs
 
 Global flags: `--json`, `--db`, `--run`. Stdout is data, stderr is logs.
+With `--json`, a failed command also prints `{"error": {"code", "kind", "message", "details"}}` to stdout (`kind` is `usage`, `not_found`, `timeout`, `conflict` or `error` by exit code, `message` is the first line, `details` the remaining lines) and still exits with the same code and prints the plain text to stderr. Errors from argument parsing, before `--json` is known, stay plain.
 Exit codes: 0 ok, 2 usage or invalid input (unknown agent, bad `--base-branch`, a gate choice outside its options), 3 not found, 4 timeout, 5 conflict (e.g. not ready, already settled), 1 other.
 
 | Verb | Does |
 |---|---|
 | `run-create --objective` | Creates an active run, prints its id, then a second line `export CONCH_RUN=<id>` (JSON is just the run) |
 | `run-list`, `run-show` | `run-show` summarizes tasks and dispatches by status, open gates, unread coordinator messages and messages not yet delivered to workers, settled ones included (those can no longer be delivered) |
-| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. It lists the workers it stopped, the tasks it cancelled (`cancelled task <id> (was dispatched): <title>`) and every settled worker's pane it closed (`closed pane <dispatch> (succeeded)`), or prints `nothing to stop or cancel`. JSON adds `closed_panes`. Worktrees and `conch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
+| `run-close [--force]` | Exit 5 listing blockers if a task is pending or dispatched or a worker is running. `--force` stops running workers (dispatch `stopped`) and marks unfinished tasks `cancelled`. Either way it closes every pane still open (including `--keep-open` ones), then marks the run closed. It lists the workers it stopped, the tasks it cancelled (`cancelled task <id> (was dispatched): <title>`) and every settled worker's pane it closed (`closed pane <dispatch> (succeeded)`), or prints `nothing to stop or cancel`. Messages to workers that were never delivered or read are listed in a `warning:` line, printed last (`msg <id> -> <dispatch>`) and the run still closes. JSON adds `closed_panes` and `undelivered_to_workers` (a list of `{"id": <msg id>, "to": "dispatch:<id>", "type": <kind>}`). Worktrees and `conch/<dispatch>` branches stay, merging or removing them is the coordinator's call |
 | `task-create --title --spec/--spec-file [--deps a,b] [--parent]` | |
 | `task-list [--ready] [--status]` | A pending task held by a gate shows as `pending (gated)`, JSON has `gated: true` |
-| `task-update --task [--status] [--note]` | `--status` is manual correction (for example back to `pending` to retry), normal flow sets task status itself |
-| `worker-start (--task \| --spec \| --spec-file) [--title] --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, titled `--title` or else the spec's first non-empty line cut at a word boundary to at most 80 characters with an ellipsis (`--title` with `--task` is a usage error), refuses if not ready (exit 5, naming the cause: `waiting on deps: tsk_a (pending), ...` and/or `gated: gate_x pending`), resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched`. Shared worktree guard: `dispatch:<id>`, and `current` when the cwd equals a recorded worktree, exit 5 naming a dispatch that is still `running` in that directory, unless `--allow-shared`. The agent, driver, base branch and worktree are resolved and guarded before any task, dispatch, worktree or branch is created, so a refusal leaves nothing behind. The prompt lists the task's resolved gates as `Decisions:` (`question -> choice`). A new worktree adds `.conch/` to the repo's `info/exclude` (once), and when the task's deps succeeded on `conch/<dispatch>` branches that the base (HEAD or `--base-branch`) does not contain, a stderr hint names them. conch never merges them. `new` is never guarded, including its outside-git fallback to the cwd. `--agent` accepts any name defined by `CONCH_AGENT_<NAME>` |
-| `worker-list`, `worker-show --dispatch [--prompt]` | Include live `driver_status` for running workers (queried from the driver on each call; `last_status` is the last event `check --wait` recorded, used for dedupe). Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path, with the full task title (only `task-list` cuts titles, at a word boundary with an ellipsis). `--prompt` prints the exact prompt text conch sent, read from the stored prompt file (JSON mode adds it as `prompt`), exit 3 if the file is gone |
+| `task-update --task [--status] [--note]` | Text output echoes a given note as a second line `note: ...`. `--status` is manual correction (for example back to `pending` to retry), normal flow sets task status itself |
+| `worker-start (--task \| --spec \| --spec-file) [--title] --agent <name> [--worktree current\|new\|dispatch:<id>] [--base-branch] [--name] [--keep-open]` | Creates the task if given a spec, titled `--title` or else the spec's first non-empty line cut at a word boundary to at most 50 characters with an ellipsis (`--title` with `--task` is a usage error), refuses if not ready (exit 5, naming the cause: `waiting on deps: tsk_a (pending), ...` and/or `gated: gate_x pending`), resolves the worktree (`new`, the default, creates a git worktree and falls back to the caller's cwd outside git; `current` is the caller's cwd; `dispatch:<id>` reuses that dispatch's recorded worktree, exit 3 if unknown or none), writes the prompt file, spawns via driver (the agent's argv carries the full prompt text), records the dispatch with its worktree, marks the task `dispatched`. Shared worktree guard: `dispatch:<id>`, and `current` when the cwd equals a recorded worktree, exit 5 naming a dispatch that is still `running` in that directory, unless `--allow-shared`. The agent, driver, base branch and worktree are resolved and guarded before any task, dispatch, worktree or branch is created, so a refusal leaves nothing behind. The prompt lists the task's resolved gates as `Decisions:` (`question -> choice`). A new worktree adds `.conch/` to the repo's `info/exclude` (once), and when the task's deps succeeded on `conch/<dispatch>` branches that the base (HEAD or `--base-branch`) does not contain, a hint names them, printed on stderr after the result line in text mode (so the first `dsp_` id is the new worker's) and as `unmerged_dep_branches` in JSON. conch never merges them. `new` is never guarded, including its outside-git fallback to the cwd. `--agent` accepts any name defined by `CONCH_AGENT_<NAME>` |
+| `worker-list`, `worker-show --dispatch [--prompt]` | Include live `driver_status` for running workers (queried from the driver on each call; `last_status` is the last event `check --wait` recorded, used for dedupe). Settled workers show `closes in Ns`, `kept open` or `closed` for the pane. `worker-show` also prints task, worktree, branch, duration, summary and report path, with the full task title (only `task-list` cuts titles, to 50 characters at a word boundary with an ellipsis). `--prompt` prints the exact prompt text conch sent, read from the stored prompt file (JSON mode adds it as `prompt`), exit 3 if the file is gone |
 | `worker-read --dispatch [--lines] [--raw]` | Human output trims trailing whitespace, drops lines of only whitespace and box-drawing or block characters (U+2500 to U+259F) and collapses repeated blank lines. `--raw` and `--json` keep everything. Prints `(no output)` when the cleaned output is empty (JSON `output` stays empty). Exit 3 with `<dispatch> pane closed` when the pane is closed or the driver no longer knows the block, the same plain message delivery warnings use |
 | `worker-stop --dispatch` | Closes the pane through the driver now. A running dispatch becomes `stopped` (task back to `pending`) and prints `<id> stopped, pane closed`. A settled dispatch keeps its status and prints `<id> pane closed (status unchanged: succeeded)`. Exit 5 if the pane is already closed |
 | `worker-keep-open --dispatch` | Sets `keep_open` and clears `close_at`, on a running or settled worker. Exit 5 if the pane is already closed |
@@ -102,7 +104,7 @@ Exit codes: 0 ok, 2 usage or invalid input (unknown agent, bad `--base-branch`, 
 | `done --outcome succeeded\|failed [--report <path>] [--summary]` | Worker shorthand: sends `worker_done` (its last line says `pane closes in Ns; keep it with: conch worker-keep-open --dispatch <id>`, `pane kept open` or `pane closes now`, and the `Exited` escalation ends the same way), settles the dispatch and task, storing `--summary` and `--report` on the dispatch, the report path resolved against the worker's cwd and made absolute in both the dispatch record and the `worker_done` body. `--report` is optional and takes any path (the worker preamble suggests `.conch/<dispatch_id>.md` in the worker's cwd, so concurrent workers never collide). Exit 5 if another dispatch of the run already has that absolute `report_path` |
 | `ask --question [--options a,b]` | Worker shorthand: sends `question` to the coordinator |
 | `reply --id <msg> --body` | Sends `reply` to the asker and delivers it to its worker like `send` |
-| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes. On timeout (exit 4) a coordinator's message lists the running workers, `conch: timed out; still running: dsp_x (opencode, 3m12s), dsp_y (claude, 40s)`, with none running it says `conch: timed out; no workers running`. A worker's is just `conch: timed out` |
+| `check [--wait] [--timeout <s>] [--types a,b] [--peek]` | Prints unread messages for the caller's mailbox and marks them read unless `--peek`. Also closes overdue panes. On timeout (exit 4) a coordinator's message lists the running workers, `conch: timed out; still running: dsp_x (opencode, 3m12s), dsp_y (claude, 40s)`, with none running it says `conch: timed out; no workers running`. A worker's is just `conch: timed out`. A coordinator with no running worker and no pending message returns at once with `conch: nothing to wait for; no workers running` (also exit 4), see Waking the coordinator |
 | `skill get`, `skill install [--dry-run] [--force]`, `skill uninstall`, `skill status` | Skill distribution, see Skill distribution |
 | `gate-create --task --question [--options a,b]`, `gate-resolve --gate --choice`, `gate-list` | Without `--options` a gate is free-form and `--choice` takes any text. With options the choice must be one of them (exit 2) |
 
@@ -124,24 +126,24 @@ and the task spec.
 1. Polls the caller's mailbox every 250 ms.
 2. For a coordinator, runs `driver.events()` on a thread for the run's `running` dispatches. Each status
    that differs from `last_status` becomes a message to `run:<id>`. `Done` becomes `status`, because
-   harnesses report it at the end of every turn, and it is skipped while the dispatch has a `question` with no reply (the worker asked and ended its turn as instructed). `Exited` without a prior `worker_done` becomes
+   harnesses report it at the end of every turn, and it is skipped while the dispatch has a `question` with no reply (the worker asked and ended its turn as instructed) or has undelivered messages (they are about to be typed in and the worker will continue). `Exited` without a prior `worker_done` becomes
    `escalation` ("exited with code N", or "exited") and marks the dispatch and task `failed`, with a pane close scheduled. `Blocked` becomes `escalation` with the driver's
-   message and a pointer to `conch worker-read`, once per transition. `Error` becomes `escalation`. `Idle` and `Working` only update `last_status`.
+   message and a pointer to `conch worker-read`, once per transition. `Error` becomes `escalation`. `Idle`, `Working` and `Starting` only update `last_status`.
    Before streaming, it reads `driver.status()` for each running dispatch so changes made while nobody
    was waiting are not lost.
-3. Whenever a dispatch's status is `Idle`, `Done` or `Blocked` it also delivers that worker's undelivered
+3. Whenever a dispatch's status is `Idle` or `Done` it also delivers that worker's undelivered
    messages (see Message delivery). Overdue panes are closed on every iteration.
-4. Returns as soon as at least one message exists, or exits 4 on timeout.
+4. Returns as soon as at least one message exists, or exits 4 on timeout. For a coordinator, once the mailbox is empty and no dispatch of the run is `running`, nothing can arrive, so it exits 4 at once with `nothing to wait for; no workers running`. This is checked on every iteration, after the mailbox read (a just-settled worker's message is still returned), so the wait ends soon after the last worker settles without a message. A worker caller always waits out its timeout.
 
 ### Message delivery
 
 `send` to `dispatch:<id>` and `reply` store the message, then try to deliver it: if the dispatch is running
-and its driver status is `Idle`, `Done` or `Blocked`, the text is typed in and `delivered_at` is set. A short
+and its driver status is `Idle` or `Done` (never `Blocked`: typing into a permission dialog presses Enter and approves it, so the note waits until the worker is idle), and the worker has been seen `Working` at least once since spawn or 30 seconds have passed since `started_at` (Claude Code briefly reports `idle` while booting, before it reads its initial prompt, so text typed then would queue behind it), the text is typed in and `delivered_at` is set. A short
 single line body goes inline (`Reply to your question: <body>` for a reply, `Note from <sender>: <body>`
-otherwise), anything else becomes `You have new conch messages. Run: conch check`. A `Working` worker keeps the
-message pending (`delivered_at` NULL). The coordinator's `check --wait` retries whenever it sees such a worker
-turn `Idle`, `Done` or `Blocked`, so a note reaches a busy worker at its next turn end while a coordinator
-waits. The worker reading a message with `conch check` sets `read_at` and, if still empty, `delivered_at`.
+otherwise), anything else becomes `You have new conch messages. Run: conch check`. A `Starting`, `Working` or `Blocked` worker keeps the
+message pending, and so does a worker with an unanswered `question` (a note then waits and is typed in together with the reply, as the pointer to `conch check`) (`delivered_at` NULL). The coordinator's `check --wait` retries whenever it sees such a worker
+turn `Idle` or `Done`, so a note reaches a busy worker at its next turn end while a coordinator
+waits. `seen_working` is set wherever a `Working` status is observed, including repeats `apply_status` otherwise ignores. `CONCH_DELIVERY_GRACE_MS` overrides the 30 second grace (tests set it to 0 or a large value). The worker reading a message with `conch check` sets `read_at` and, if still empty, `delivered_at`.
 
 ### Delayed pane close
 

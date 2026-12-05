@@ -28,6 +28,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!(
             "../../migrations/0003_delayed_close_delivery.sql"
         )),
+        M::up(include_str!("../../migrations/0004_seen_working.sql")),
     ])
 }
 
