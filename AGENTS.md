@@ -15,6 +15,8 @@ make install                                # cargo install --path . --locked, t
 ```
 
 The ignored Rex test creates its own throwaway session (`conch-test-<pid>`) and kills only that one.
+Before a release, or after changing delivery, waiting, pane lifecycle or the Rex driver, run the live smoke test in
+`docs/smoke-test.md` (a Claude tester drives real workers through Rex).
 
 ## Architecture
 
